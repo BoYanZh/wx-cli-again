@@ -209,6 +209,7 @@ wx unread                                        # 有未读消息的会话
 wx unread --filter private,group                 # 只看真人未读（过滤公众号/折叠入口）
 wx new-messages                                  # 上次检查后的新消息（增量）
 wx history "张三"                                # 最近 50 条记录
+wx history example42                             # 完整微信号（alias），忽略大小写
 wx history "张三" -n 2000                        # 拉更多历史消息
 wx history "AI群" --since 2026-04-01 --until 2026-04-15
 wx search "关键词"                               # 全库搜索

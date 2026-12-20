@@ -342,7 +342,7 @@ wx history "张三" --json | jq '.meta'
 wx history "张三" --json --with-meta | jq '.meta.cache_mode_per_shard'
 ```
 
-CHAT 参数支持昵称、备注名、微信 ID，模糊匹配。不确定准确名称时，先用 `wx contacts --query` 搜索。
+聊天对象优先匹配内部 username，再精确匹配完整微信号（alias，不区分大小写），最后按显示名精确或模糊匹配。微信号冲突时请指定 username。只知道微信号片段时，先用 `wx contacts --query` 搜索。
 
 ---
 

@@ -75,7 +75,7 @@ enum Commands {
     },
     /// 查看聊天记录
     History {
-        /// 聊天对象名称（支持模糊匹配）
+        /// 聊天对象（用户名、完整微信号或显示名，显示名支持模糊匹配）
         chat: String,
         /// 消息数量
         #[arg(short = 'n', long, default_value = "50")]
@@ -140,7 +140,7 @@ enum Commands {
     },
     /// 导出聊天记录到文件
     Export {
-        /// 聊天对象名称
+        /// 聊天对象（用户名、完整微信号或显示名）
         chat: String,
         /// 起始时间 YYYY-MM-DD
         #[arg(long)]
@@ -190,7 +190,7 @@ enum Commands {
     },
     /// 聊天统计分析
     Stats {
-        /// 聊天对象名称（支持模糊匹配）
+        /// 聊天对象（用户名、完整微信号或显示名，显示名支持模糊匹配）
         chat: String,
         /// 起始时间 YYYY-MM-DD
         #[arg(long)]
@@ -297,7 +297,7 @@ enum Commands {
     },
     /// 列出某会话的图片附件，返回不透明 attachment_id
     Attachments {
-        /// 会话名称（联系人显示名 / wxid / @chatroom username 都可以）
+        /// 会话名称（显示名、完整微信号、wxid 或群 username）
         chat: String,
         /// 类型（当前仅支持 image）
         #[arg(long = "kind", value_name = "KIND",

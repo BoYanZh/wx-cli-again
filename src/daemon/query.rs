@@ -424,7 +424,7 @@ pub async fn q_history(
     debug_source: bool,
 ) -> Result<Value> {
     let username =
-        resolve_username(chat, names).with_context(|| format!("找不到联系人: {}", chat))?;
+        resolve_username(chat, names)?.with_context(|| format!("找不到联系人: {}", chat))?;
     let display = names.display(&username);
     let chat_type = chat_type_of(&username, names);
     let is_group = chat_type == "group";
@@ -778,7 +778,7 @@ async fn search_via_fts(
     let filter_unames: Option<Vec<String>> = if let Some(list) = chats {
         let mut u = Vec::new();
         for chat in list {
-            if let Some(uname) = resolve_username(chat, names) {
+            if let Some(uname) = resolve_username(chat, names)? {
                 u.push(uname);
             }
         }
@@ -1016,7 +1016,7 @@ pub async fn q_search(
 
     if let Some(chat_names) = chats {
         for chat_name in &chat_names {
-            if let Some(uname) = resolve_username(chat_name, names) {
+            if let Some(uname) = resolve_username(chat_name, names)? {
                 let (shards, _) = find_msg_shards(db, names, &uname, None, None).await?;
                 for shard in shards {
                     scanned_rel_keys.insert(shard.rel_key.clone());
@@ -1302,12 +1302,24 @@ async fn contacts_match_alias_nickname_and_pinyin_even_with_a_remark() {
 
 // ─── 内部辅助函数 ────────────────────────────────────────────────────────────
 
-fn resolve_username(chat_name: &str, names: &Names) -> Option<String> {
-    if names.map.contains_key(chat_name)
-        || chat_name.contains("@chatroom")
-        || chat_name.starts_with("wxid_")
-    {
-        return Some(chat_name.to_string());
+fn resolve_username(chat_name: &str, names: &Names) -> Result<Option<String>> {
+    if names.map.contains_key(chat_name) {
+        return Ok(Some(chat_name.to_string()));
+    }
+    if chat_name.is_empty() {
+        return Ok(None);
+    }
+    let mut aliases = names.contact_search.iter()
+        .filter(|(_, fields)| fields.alias.eq_ignore_ascii_case(chat_name))
+        .map(|(username, _)| username);
+    if let Some(username) = aliases.next() {
+        if aliases.next().is_some() {
+            anyhow::bail!("微信号 {} 匹配多个联系人，请用 username 指定聊天对象", chat_name);
+        }
+        return Ok(Some(username.clone()));
+    }
+    if chat_name.contains("@chatroom") || chat_name.starts_with("wxid_") {
+        return Ok(Some(chat_name.to_string()));
     }
     let low = chat_name.to_lowercase();
     // 精确匹配显示名：排序后取第一个，保证确定性
@@ -1319,7 +1331,7 @@ fn resolve_username(chat_name: &str, names: &Names) -> Option<String> {
         .collect();
     exact.sort();
     if let Some(u) = exact.into_iter().next() {
-        return Some(u.clone());
+        return Ok(Some(u.clone()));
     }
     // 模糊匹配：取 display name 最短的（最精确），相同长度取字典序最小
     let mut candidates: Vec<(&String, &String)> = names
@@ -1328,10 +1340,38 @@ fn resolve_username(chat_name: &str, names: &Names) -> Option<String> {
         .filter(|(_, display)| display.to_lowercase().contains(&low))
         .collect();
     candidates.sort_by_key(|(uname, display)| (display.len(), uname.as_str()));
-    candidates
+    Ok(candidates
         .into_iter()
         .next()
-        .map(|(uname, _)| uname.clone())
+        .map(|(uname, _)| uname.clone()))
+}
+
+#[cfg(test)]
+#[test]
+fn resolve_chat_prefers_username_then_unique_alias_then_display() {
+    let mut names = Names::default();
+    names.map.insert("wxid_a".into(), "Alice".into());
+    names.map.insert("wxid_b".into(), "Example42".into());
+    names.contact_search.insert("wxid_a".into(), ContactSearch {
+        alias: "example42".into(),
+        ..Default::default()
+    });
+    for (input, expected) in [
+        ("EXAMPLE42", Some("wxid_a")),
+        ("Example42", Some("wxid_a")),
+        ("ample", Some("wxid_b")),
+        ("alice", Some("wxid_a")),
+        ("", None),
+    ] {
+        assert_eq!(resolve_username(input, &names).unwrap().as_deref(), expected);
+    }
+    names.contact_search.insert("wxid_b".into(), ContactSearch {
+        alias: "EXAMPLE42".into(),
+        ..Default::default()
+    });
+    assert!(resolve_username("Example42", &names).is_err());
+    names.map.insert("Example42".into(), "Other".into());
+    assert_eq!(resolve_username("Example42", &names).unwrap().as_deref(), Some("Example42"));
 }
 
 /// 定位 talker 所在消息分片。
@@ -3436,7 +3476,7 @@ pub async fn q_unread(
 /// 若表不存在则退化为从消息记录聚合有发言记录的成员
 pub async fn q_members(db: &DbCache, names: &Names, chat: &str) -> Result<Value> {
     let username =
-        resolve_username(chat, names).with_context(|| format!("找不到联系人: {}", chat))?;
+        resolve_username(chat, names)?.with_context(|| format!("找不到联系人: {}", chat))?;
 
     if !username.contains("@chatroom") {
         anyhow::bail!("'{}' 不是群聊，无法查看群成员", names.display(&username));
@@ -4033,7 +4073,7 @@ pub async fn q_stats(
     debug_source: bool,
 ) -> Result<Value> {
     let username =
-        resolve_username(chat, names).with_context(|| format!("找不到联系人: {}", chat))?;
+        resolve_username(chat, names)?.with_context(|| format!("找不到联系人: {}", chat))?;
     let display = names.display(&username);
     let chat_type = chat_type_of(&username, names);
     let is_group = chat_type == "group";
@@ -4597,7 +4637,7 @@ pub async fn q_sns_feed(
     let limit = limit.min(SNS_MAX_LIMIT);
     let user_uname = match user {
         Some(q) => {
-            Some(resolve_username(q, names).with_context(|| format!("找不到联系人: {}", q))?)
+            Some(resolve_username(q, names)?.with_context(|| format!("找不到联系人: {}", q))?)
         }
         None => None,
     };
@@ -4668,7 +4708,7 @@ pub async fn q_sns_search(
     let limit = limit.min(SNS_MAX_LIMIT);
     let user_uname = match user {
         Some(q) => {
-            Some(resolve_username(q, names).with_context(|| format!("找不到联系人: {}", q))?)
+            Some(resolve_username(q, names)?.with_context(|| format!("找不到联系人: {}", q))?)
         }
         None => None,
     };
@@ -5097,7 +5137,7 @@ pub async fn q_attachments(
     use crate::attachment::{AttachmentId, AttachmentKind};
 
     let username =
-        resolve_username(chat, names).with_context(|| format!("找不到联系人: {}", chat))?;
+        resolve_username(chat, names)?.with_context(|| format!("找不到联系人: {}", chat))?;
     let display = names.display(&username);
     let chat_type = chat_type_of(&username, names);
     let is_group = chat_type == "group";

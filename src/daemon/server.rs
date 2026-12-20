@@ -133,20 +133,66 @@ async fn handle_connection_windows(
     Ok(())
 }
 
+/// 获取最新 `Names`：若 `contact/contact.db`（或其 WAL）的 mtime 发生变化则自动刷新，
+/// 并保留 `msg_db_keys` / `biz_msg_db_keys`。未变更时只做两次 stat + O(1) `Arc::clone`。
+async fn current_names(
+    db: &DbCache,
+    names: &tokio::sync::RwLock<Arc<Names>>,
+) -> Arc<Names> {
+    const CONTACT_REL: &str = "contact/contact.db";
+    let current = {
+        let guard = names.read().await;
+        Arc::clone(&*guard)
+    };
+    if db.key_hex(CONTACT_REL).is_none() {
+        return current;
+    }
+    let live_sig = db.source_mtime_sig(CONTACT_REL);
+    if live_sig == (0, 0) || live_sig == current.contact_mtime_sig {
+        return current;
+    }
+
+    // 写锁内双检，避免并发请求重复重载 contact.db
+    let mut guard = names.write().await;
+    let live_sig = db.source_mtime_sig(CONTACT_REL);
+    if live_sig == (0, 0) || live_sig == guard.contact_mtime_sig {
+        return Arc::clone(&*guard);
+    }
+    match super::query::load_names(db).await {
+        Ok(mut refreshed) => {
+            refreshed.msg_db_keys = guard.msg_db_keys.clone();
+            refreshed.biz_msg_db_keys = guard.biz_msg_db_keys.clone();
+            let count = refreshed.map.len();
+            let arc = Arc::new(refreshed);
+            *guard = Arc::clone(&arc);
+            eprintln!("[server] contact.db 已变更，自动刷新联系人缓存: {} 个", count);
+            arc
+        }
+        Err(e) => {
+            eprintln!("[server] 自动刷新联系人缓存失败（沿用旧缓存）: {:#}", e);
+            Arc::clone(&*guard)
+        }
+    }
+}
+
 async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Names>>) -> Response {
     use super::query;
     use crate::ipc::Request::*;
 
-    // 取 guard → O(1) clone Arc → 立即 drop 锁。后续 await 期间不持有锁，
-    // 多个并发 IPC 请求可以真正并行。Names 本身不可变（由 daemon 启动时
-    // 一次性构建），共享 Arc 即可。
-    let names_arc: Arc<Names> = {
-        let guard = names.read().await;
-        Arc::clone(&*guard)
-    };
+    if matches!(req, Ping) {
+        return Response::ok(serde_json::json!({ "pong": true }));
+    }
+    if matches!(req, ReloadConfig) {
+        return match reload_config(db, names).await {
+            Ok(v) => Response::ok(v),
+            Err(e) => Response::err(e.to_string()),
+        };
+    }
+
+    let names_arc = current_names(db, names).await;
 
     match req {
-        Ping => Response::ok(serde_json::json!({ "pong": true })),
+        Ping | ReloadConfig => unreachable!(),
         Sessions {
             limit,
             with_meta,
@@ -339,10 +385,6 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
                 Err(e) => Response::err(e.to_string()),
             }
         }
-        ReloadConfig => match reload_config(db, names).await {
-            Ok(v) => Response::ok(v),
-            Err(e) => Response::err(e.to_string()),
-        },
         BizArticles {
             limit,
             account,
@@ -512,5 +554,88 @@ mod contacts_tests {
         assert_eq!(all["total"], 2);
         assert_eq!(usernames(&all).len(), 1);
         assert!(usernames(&all)[0] == "wxid_alice");
+    }
+
+    #[tokio::test]
+    async fn current_names_auto_refreshes_when_contact_db_changes_and_preserves_shards() {
+        use super::super::cache::{mtime_nanos, DbCache};
+        use rusqlite::Connection;
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        let root = std::env::temp_dir().join(format!(
+            "wx_names_refresh_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let db_dir = root.join("db_storage");
+        let cache_dir = root.join("cache");
+        let contact_src = db_dir.join("contact").join("contact.db");
+        std::fs::create_dir_all(contact_src.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::write(&contact_src, b"fake encrypted contact db").unwrap();
+
+        let rel_key = "contact/contact.db";
+        let cached_hash = format!("{:x}", md5::compute(rel_key.as_bytes()));
+        let decrypted_path = cache_dir.join(format!("{}.db", cached_hash));
+        {
+            let conn = Connection::open(&decrypted_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE contact (
+                    username TEXT, nick_name TEXT, remark TEXT, verify_flag INTEGER,
+                    flag INTEGER, delete_flag INTEGER, alias TEXT,
+                    quan_pin TEXT, remark_quan_pin TEXT,
+                    pin_yin_initial TEXT, remark_pin_yin_initial TEXT
+                );
+                INSERT INTO contact VALUES (
+                    'wxid_new', '小新', '新备注', 0, 1, 0, 'new_alias',
+                    'XIAOXIN', 'XINBEIZHU', 'XX', 'XBZ'
+                );",
+            )
+            .unwrap();
+        }
+
+        let db_mt = mtime_nanos(&contact_src);
+        let mtime_file = cache_dir.join("_mtimes.json");
+        std::fs::write(
+            &mtime_file,
+            serde_json::to_string(&serde_json::json!({
+                rel_key: {
+                    "db_mt": db_mt,
+                    "wal_mt": 0u64,
+                    "path": decrypted_path.display().to_string(),
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut all_keys = HashMap::new();
+        all_keys.insert(rel_key.to_string(), "11".repeat(32));
+        let db = DbCache::with_dirs(db_dir, cache_dir, mtime_file, all_keys)
+            .await
+            .unwrap();
+
+        // 初始 Names 的 mtime 签名为 (0, 0)，模拟 contact.db 在运行期发生了更新
+        let mut stale = Names::default();
+        stale.msg_db_keys = vec!["message/message_0.db".into()];
+        stale.biz_msg_db_keys = vec!["message/biz_message_0.db".into()];
+        let names_lock = tokio::sync::RwLock::new(Arc::new(stale));
+
+        let refreshed = super::current_names(&db, &names_lock).await;
+        assert_eq!(refreshed.display("wxid_new"), "新备注");
+        assert!(refreshed.friend_usernames.contains("wxid_new"));
+        assert_eq!(refreshed.contact_mtime_sig, (db_mt, 0));
+        assert_eq!(refreshed.msg_db_keys, vec!["message/message_0.db"]);
+        assert_eq!(refreshed.biz_msg_db_keys, vec!["message/biz_message_0.db"]);
+
+        // 再次调用走快路径，复用同一个 Arc
+        let second = super::current_names(&db, &names_lock).await;
+        assert!(Arc::ptr_eq(&refreshed, &second));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

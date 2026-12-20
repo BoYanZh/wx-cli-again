@@ -192,7 +192,7 @@ wx search "会议" --in "工作群" --since 2026-01-01
 ```bash
 # 联系人列表 / 搜索
 wx contacts                  # 默认列出好友
-wx contacts --query "李"     # 搜索微信号（alias）、用户名、昵称、备注或其全拼
+wx contacts --query "李"     # 搜索微信号（alias）、用户名、昵称、备注或其拼音（全拼/首字母）
 wx contacts --all            # 所有私人联系人，包括非好友群成员
 wx contacts --all -q "李"    # 搜索所有私人联系人
 
@@ -342,7 +342,7 @@ wx history "张三" --json | jq '.meta'
 wx history "张三" --json --with-meta | jq '.meta.cache_mode_per_shard'
 ```
 
-聊天对象优先匹配内部 username，再精确匹配完整微信号（alias，不区分大小写），最后按显示名精确或模糊匹配。微信号冲突时请指定 username。只知道微信号片段时，先用 `wx contacts --query` 搜索。
+聊天对象优先匹配内部 username，再精确匹配完整微信号（alias，不区分大小写），最后按显示名精确或模糊匹配（好友/群聊优先于非好友缓存联系人）。微信号冲突时请指定 username。只知道微信号片段时，先用 `wx contacts --query` 搜索。
 
 ---
 
@@ -369,6 +369,6 @@ wx history "张三" --json --with-meta | jq '.meta.cache_mode_per_shard'
 
 **daemon 无响应**：`wx daemon stop` 后重新调用任意命令自动重启。
 
-**找不到聊天**：用 `wx contacts --all --query` 搜索微信号、用户名、昵称、备注或其全拼，再用返回的 `username` 查询。
+**找不到聊天**：用 `wx contacts --all --query` 搜索微信号、用户名、昵称、备注或其拼音（全拼/首字母），再用返回的 `username` 查询。
 
 **为什么只能获取 500 条消息？**：这是默认输出条数，不是硬限制。显式传 `-n` 即可，例如 `wx history "张三" -n 2000` 或 `wx export "张三" -n 2000 -o chat.md`。

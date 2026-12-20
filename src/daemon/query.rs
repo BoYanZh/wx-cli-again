@@ -52,6 +52,8 @@ struct ContactSearch {
     nickname: String,
     nickname_pinyin: String,
     remark_pinyin: String,
+    nickname_pinyin_initial: String,
+    remark_pinyin_initial: String,
 }
 
 /// 联系人名称缓存
@@ -59,6 +61,8 @@ struct ContactSearch {
 pub struct Names {
     contact_search: HashMap<String, ContactSearch>,
     pub friend_usernames: HashSet<String>,
+    /// `contact/contact.db` 与 `-wal` 的 mtime 签名，用于自动感知联系人库变更
+    pub contact_mtime_sig: (u64, u64),
     /// username -> display_name
     pub map: HashMap<String, String>,
     /// md5(username) -> username（用于从 Msg_<md5> 表名反推联系人）
@@ -236,6 +240,8 @@ async fn session_last_timestamp(db: &DbCache, username: &str) -> Option<i64> {
 
 /// 加载联系人缓存（从 contact/contact.db）
 pub async fn load_names(db: &DbCache) -> Result<Names> {
+    // 先记录源文件 mtime 签名，再读取；若读取期间微信写入新变更，下次请求会检测到更新。
+    let contact_mtime_sig = db.source_mtime_sig("contact/contact.db");
     let path = db.get("contact/contact.db").await?;
     let mut map = HashMap::new();
     let mut verify_flags: HashMap<String, i64> = HashMap::new();
@@ -245,10 +251,12 @@ pub async fn load_names(db: &DbCache) -> Result<Names> {
         let p2 = p.clone();
         let rows = tokio::task::spawn_blocking(move || {
             let conn = Connection::open(&p2).context("打开 contact.db 失败")?;
-            let mut stmt =
-                conn.prepare("SELECT username, nick_name, remark, verify_flag,
-                    (flag & 1) != 0 AND delete_flag = 0, alias, quan_pin, remark_quan_pin
-                    FROM contact")?;
+            let mut stmt = conn.prepare(
+                "SELECT username, nick_name, remark, verify_flag,
+                    (flag & 1) != 0 AND delete_flag = 0, alias, quan_pin, remark_quan_pin,
+                    pin_yin_initial, remark_pin_yin_initial
+                    FROM contact",
+            )?;
             let rows = stmt
                 .query_map([], |row| {
                     Ok((
@@ -258,6 +266,8 @@ pub async fn load_names(db: &DbCache) -> Result<Names> {
                             alias: row.get(5).unwrap_or_default(),
                             nickname_pinyin: row.get(6).unwrap_or_default(),
                             remark_pinyin: row.get(7).unwrap_or_default(),
+                            nickname_pinyin_initial: row.get(8).unwrap_or_default(),
+                            remark_pinyin_initial: row.get(9).unwrap_or_default(),
                         },
                         row.get::<_, String>(2).unwrap_or_default(),
                         row.get::<_, i64>(3).unwrap_or(0),
@@ -294,6 +304,7 @@ pub async fn load_names(db: &DbCache) -> Result<Names> {
     Ok(Names {
         contact_search,
         friend_usernames,
+        contact_mtime_sig,
         map,
         md5_to_uname,
         msg_db_keys: Vec::new(),
@@ -761,7 +772,7 @@ async fn search_via_fts(
     db: &DbCache,
     names: &Names,
     keyword: &str,
-    chats: Option<&Vec<String>>,
+    filter_unames: Option<&[String]>,
     limit: usize,
     since: Option<i64>,
     until: Option<i64>,
@@ -774,24 +785,16 @@ async fn search_via_fts(
         return Ok(None);
     };
 
-    // 预先把 --in CHAT 解析成 username，在同一 conn 上查 name2id（勿二次 online-only open）
-    let filter_unames: Option<Vec<String>> = if let Some(list) = chats {
-        let mut u = Vec::new();
-        for chat in list {
-            if let Some(uname) = resolve_username(chat, names)? {
-                u.push(uname);
-            }
-        }
-        if u.is_empty() {
+    let filter_unames: Option<Vec<String>> = match filter_unames {
+        Some([]) => {
             return Ok(Some(json!({
                 "keyword": keyword,
                 "count": 0,
                 "results": [],
             })));
         }
-        Some(u)
-    } else {
-        None
+        Some(list) => Some(list.to_vec()),
+        None => None,
     };
 
     let kw = keyword.to_string();
@@ -969,15 +972,41 @@ pub async fn q_search(
     with_meta: bool,
     debug_source: bool,
 ) -> Result<Value> {
+    // 统一在入口解析 --in 聊天对象，避免找不到联系人时静默返回空，也避免 alias 冲突触发无意义的 FTS 回退日志
+    let resolved_chats: Option<Vec<String>> = match chats {
+        Some(list) => {
+            let mut unames = Vec::with_capacity(list.len());
+            for chat in &list {
+                let uname = resolve_username(chat, names)?
+                    .with_context(|| format!("找不到联系人: {}", chat))?;
+                if !unames.contains(&uname) {
+                    unames.push(uname);
+                }
+            }
+            Some(unames)
+        }
+        None => None,
+    };
+
     // 优先走 message_fts.db 的 content 表（LIKE），避免解密/扫描所有 message_N
     // 自定义 tokenizer 的 MATCH 路径需要 MMFtsTokenizer，这里用 content 表兜底。
     if msg_type.is_none() {
-        match search_via_fts(db, names, keyword, chats.as_ref(), limit, since, until).await {
+        match search_via_fts(
+            db,
+            names,
+            keyword,
+            resolved_chats.as_deref(),
+            limit,
+            since,
+            until,
+        )
+        .await
+        {
             Ok(Some(mut v)) => {
                 // Agent-first：与 history/new_messages 一样始终带完整 freshness meta，
                 // 避免 FTS 快路径静默丢掉 unknown_shards / status。
                 let unknown_shards = current_unknown_shards(db, names);
-                let windowed = since.is_some() || until.is_some() || chats.is_some();
+                let windowed = since.is_some() || until.is_some() || resolved_chats.is_some();
                 let hit = v.get("count").and_then(|c| c.as_u64()).unwrap_or(0) as usize;
                 let meta = meta_for_global_query(
                     1,
@@ -1014,26 +1043,24 @@ pub async fn q_search(
     let mut cache_modes: HashMap<String, String> = HashMap::new();
     let mut shard_paths: HashMap<String, String> = HashMap::new();
 
-    if let Some(chat_names) = chats {
-        for chat_name in &chat_names {
-            if let Some(uname) = resolve_username(chat_name, names)? {
-                let (shards, _) = find_msg_shards(db, names, &uname, None, None).await?;
-                for shard in shards {
-                    scanned_rel_keys.insert(shard.rel_key.clone());
-                    cache_modes
-                        .insert(shard.rel_key.clone(), shard.cache_mode.as_str().to_string());
-                    shard_paths.insert(
-                        shard.rel_key.clone(),
-                        shard.path.to_string_lossy().into_owned(),
-                    );
-                    targets.push((
-                        shard.rel_key,
-                        shard.path.to_string_lossy().into_owned(),
-                        shard.table,
-                        names.display(&uname),
-                        uname.clone(),
-                    ));
-                }
+    if let Some(unames) = resolved_chats {
+        for uname in &unames {
+            let (shards, _) = find_msg_shards(db, names, uname, None, None).await?;
+            for shard in shards {
+                scanned_rel_keys.insert(shard.rel_key.clone());
+                cache_modes
+                    .insert(shard.rel_key.clone(), shard.cache_mode.as_str().to_string());
+                shard_paths.insert(
+                    shard.rel_key.clone(),
+                    shard.path.to_string_lossy().into_owned(),
+                );
+                targets.push((
+                    shard.rel_key,
+                    shard.path.to_string_lossy().into_owned(),
+                    shard.table,
+                    names.display(uname),
+                    uname.clone(),
+                ));
             }
         }
     } else {
@@ -1256,14 +1283,31 @@ pub async fn q_contacts(names: &Names, query: Option<&str>, limit: usize, all: b
         .filter_map(|(u, d)| {
             let fields = names.contact_search.get(u).unwrap_or(&empty);
             if let Some(q) = &needle {
-                // 有备注时 display 是备注，仍需独立匹配原昵称。
-                let values = [u, d, &fields.alias, &fields.nickname,
-                    &fields.nickname_pinyin, &fields.remark_pinyin];
+                // 有备注时 display 是备注，仍需独立匹配原昵称、全拼及拼音首字母。
+                let values = [
+                    u,
+                    d,
+                    &fields.alias,
+                    &fields.nickname,
+                    &fields.nickname_pinyin,
+                    &fields.remark_pinyin,
+                    &fields.nickname_pinyin_initial,
+                    &fields.remark_pinyin_initial,
+                ];
                 if !values.iter().any(|s| s.to_lowercase().contains(q)) {
                     return None;
                 }
             }
-            Some(json!({ "username": u, "display": d, "alias": fields.alias }))
+            let mut item = serde_json::Map::new();
+            item.insert("username".into(), json!(u));
+            item.insert("display".into(), json!(d));
+            if !fields.alias.is_empty() {
+                item.insert("alias".into(), json!(fields.alias));
+            }
+            if !fields.nickname.is_empty() && fields.nickname != *d {
+                item.insert("nickname".into(), json!(fields.nickname));
+            }
+            Some(Value::Object(item))
         })
         .collect();
 
@@ -1291,16 +1335,36 @@ async fn contacts_match_alias_nickname_and_pinyin_even_with_a_remark() {
         nickname: "小王".into(),
         nickname_pinyin: "XIAOWANG".into(),
         remark_pinyin: "LIMING".into(),
+        nickname_pinyin_initial: "XW".into(),
+        remark_pinyin_initial: "LM".into(),
     });
-    for q in ["wxid", "esta0", "小王", "李明", "xiaowang", "liming"] {
+    for q in ["wxid", "esta0", "小王", "李明", "xiaowang", "liming", "xw", "lm"] {
         let result = q_contacts(&names, Some(q), 1, false).await.unwrap();
         assert_eq!(result["total"], 1, "{q}");
         assert_eq!(result["contacts"][0]["alias"], "TestA0");
         assert_eq!(result["contacts"][0]["display"], "李明");
+        assert_eq!(result["contacts"][0]["nickname"], "小王");
     }
+
+    // 未设置微信号且无备注时，不输出空的 alias 或重复的 nickname
+    let plain_id = "wxid_plain";
+    names.map.insert(plain_id.into(), "普通人".into());
+    names.friend_usernames.insert(plain_id.into());
+    names.contact_search.insert(plain_id.into(), ContactSearch {
+        nickname: "普通人".into(),
+        ..Default::default()
+    });
+    let plain = q_contacts(&names, Some("普通人"), 1, false).await.unwrap();
+    let obj = plain["contacts"][0].as_object().unwrap();
+    assert!(!obj.contains_key("alias"));
+    assert!(!obj.contains_key("nickname"));
 }
 
 // ─── 内部辅助函数 ────────────────────────────────────────────────────────────
+
+fn is_preferred_chat(username: &str, names: &Names) -> bool {
+    username.contains("@chatroom") || names.friend_usernames.contains(username)
+}
 
 fn resolve_username(chat_name: &str, names: &Names) -> Result<Option<String>> {
     if names.map.contains_key(chat_name) {
@@ -1322,24 +1386,28 @@ fn resolve_username(chat_name: &str, names: &Names) -> Result<Option<String>> {
         return Ok(Some(chat_name.to_string()));
     }
     let low = chat_name.to_lowercase();
-    // 精确匹配显示名：排序后取第一个，保证确定性
+    // 精确匹配显示名：好友/群聊优先于非好友缓存联系人，同级按 username 字典序保证确定性
     let mut exact: Vec<&String> = names
         .map
         .iter()
         .filter(|(_, display)| display.to_lowercase() == low)
         .map(|(uname, _)| uname)
         .collect();
-    exact.sort();
+    exact.sort_by_key(|uname| (!is_preferred_chat(uname, names), uname.as_str()));
     if let Some(u) = exact.into_iter().next() {
         return Ok(Some(u.clone()));
     }
-    // 模糊匹配：取 display name 最短的（最精确），相同长度取字典序最小
+    // 模糊匹配：好友/群聊优先，同级取 display name 最短（最精确），再按 username 字典序
     let mut candidates: Vec<(&String, &String)> = names
         .map
         .iter()
         .filter(|(_, display)| display.to_lowercase().contains(&low))
         .collect();
-    candidates.sort_by_key(|(uname, display)| (display.len(), uname.as_str()));
+    candidates.sort_by_key(|(uname, display)| (
+        !is_preferred_chat(uname, names),
+        display.len(),
+        uname.as_str(),
+    ));
     Ok(candidates
         .into_iter()
         .next()
@@ -1372,6 +1440,104 @@ fn resolve_chat_prefers_username_then_unique_alias_then_display() {
     assert!(resolve_username("Example42", &names).is_err());
     names.map.insert("Example42".into(), "Other".into());
     assert_eq!(resolve_username("Example42", &names).unwrap().as_deref(), Some("Example42"));
+}
+
+#[cfg(test)]
+#[test]
+fn resolve_chat_prefers_friends_and_chatrooms_over_strangers() {
+    let mut names = Names::default();
+    // 精确匹配同名：陌生人 username 字典序更靠前，仍应优先命中好友
+    names.map.insert("wxid_000_stranger".into(), "小明".into());
+    names.map.insert("wxid_zzz_friend".into(), "小明".into());
+    names.friend_usernames.insert("wxid_zzz_friend".into());
+
+    assert_eq!(
+        resolve_username("小明", &names).unwrap().as_deref(),
+        Some("wxid_zzz_friend")
+    );
+
+    // 模糊匹配：陌生人名字更短，仍应优先命中群聊/好友
+    names.map.insert("wxid_000_short".into(), "小项目".into());
+    names.map.insert("12345@chatroom".into(), "核心项目讨论群".into());
+    assert_eq!(
+        resolve_username("项目", &names).unwrap().as_deref(),
+        Some("12345@chatroom")
+    );
+
+    // 精确匹配非好友（如公众号）仍优先于好友的模糊匹配
+    names.map.insert("gh_bank".into(), "招商银行".into());
+    names.map.insert("wxid_mgr".into(), "招商银行客户经理".into());
+    names.friend_usernames.insert("wxid_mgr".into());
+    assert_eq!(
+        resolve_username("招商银行", &names).unwrap().as_deref(),
+        Some("gh_bank")
+    );
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn search_in_unknown_chat_or_ambiguous_alias_returns_error() {
+    let tmp = std::env::temp_dir().join(format!(
+        "wx_search_resolve_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let db_dir = tmp.join("db");
+    let cache_dir = tmp.join("cache");
+    let mtime_file = tmp.join("mtime.json");
+    std::fs::create_dir_all(&db_dir).unwrap();
+    let db = DbCache::with_dirs(db_dir, cache_dir, mtime_file, HashMap::new())
+        .await
+        .unwrap();
+
+    let mut names = Names::default();
+    names.map.insert("wxid_a".into(), "Alice".into());
+    names.map.insert("wxid_b".into(), "Bob".into());
+    names.contact_search.insert("wxid_a".into(), ContactSearch {
+        alias: "dup_alias".into(),
+        ..Default::default()
+    });
+    names.contact_search.insert("wxid_b".into(), ContactSearch {
+        alias: "dup_alias".into(),
+        ..Default::default()
+    });
+
+    let err_missing = q_search(
+        &db,
+        &names,
+        "hello",
+        Some(vec!["nobody_here".into()]),
+        10,
+        None,
+        None,
+        None,
+        false,
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert!(err_missing.to_string().contains("找不到联系人"));
+
+    let err_dup = q_search(
+        &db,
+        &names,
+        "hello",
+        Some(vec!["dup_alias".into()]),
+        10,
+        None,
+        None,
+        None,
+        false,
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert!(err_dup.to_string().contains("匹配多个联系人"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 /// 定位 talker 所在消息分片。

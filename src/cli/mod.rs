@@ -123,13 +123,13 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// 查看联系人
+    /// 查看私人联系人
     Contacts {
-        /// 按名字过滤
+        /// 按显示名或用户名过滤
         #[arg(short = 'q', long)]
         query: Option<String>,
-        /// 显示数量
-        #[arg(short = 'n', long, default_value = "50")]
+        /// 最多显示的数量（默认显示全部匹配项）
+        #[arg(short = 'n', long, default_value_t = usize::MAX, hide_default_value = true)]
         limit: usize,
         /// 输出 JSON（默认 YAML）
         #[arg(long)]
@@ -687,9 +687,25 @@ fn dispatch(cli: Cli) -> Result<()> {
 }
 
 #[cfg(test)]
-mod clap_msg_type_wiring_tests {
+mod clap_wiring_tests {
     use super::Cli;
     use clap::Parser;
+
+    #[test]
+    fn contacts_only_limits_results_when_requested() {
+        for (args, expected) in [
+            (vec![], usize::MAX),
+            (vec!["--query", "李"], usize::MAX),
+            (vec!["-n", "50"], 50),
+            (vec!["--limit", "0"], 0),
+        ] {
+            let cli = Cli::try_parse_from(["wx", "contacts"].into_iter().chain(args)).unwrap();
+            let super::Commands::Contacts { limit, .. } = cli.command else {
+                panic!("expected Contacts");
+            };
+            assert_eq!(limit, expected);
+        }
+    }
 
     /// Real CLI parse path (not just parse_msg_type helper): clap value_parser must accept
     /// agent type_id round-trips and numeric codes.

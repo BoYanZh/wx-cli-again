@@ -316,7 +316,8 @@ V2 image key 提取：
 ### 联系人 & 群组
 
 ```bash
-wx contacts                  # 联系人列表
+wx contacts                  # 全部私人联系人
+wx contacts -n 50            # 只显示前 50 条
 wx contacts --query "李"     # 按名字搜索
 wx members "AI交流群"        # 群成员列表
 ```

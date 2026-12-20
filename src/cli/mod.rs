@@ -123,8 +123,11 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// 查看私人联系人
+    /// 查看微信好友
     Contacts {
+        /// 包含非好友的私人联系人（如群成员）
+        #[arg(long)]
+        all: bool,
         /// 按显示名或用户名过滤
         #[arg(short = 'q', long)]
         query: Option<String>,
@@ -511,7 +514,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 debug_source: base_debug_source,
             },
         ),
-        Commands::Contacts { query, limit, json } => contacts::cmd_contacts(query, limit, json),
+        Commands::Contacts { query, limit, all, json } => contacts::cmd_contacts(query, limit, all, json),
         Commands::Export {
             chat,
             since,

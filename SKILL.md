@@ -191,8 +191,10 @@ wx search "会议" --in "工作群" --since 2026-01-01
 
 ```bash
 # 联系人列表 / 搜索
-wx contacts
-wx contacts --query "李"
+wx contacts                  # 默认列出好友
+wx contacts --query "李"     # 搜索好友
+wx contacts --all            # 所有私人联系人，包括非好友群成员
+wx contacts --all -q "李"    # 搜索所有私人联系人
 
 # 群成员列表
 wx members "AI交流群"
@@ -367,6 +369,6 @@ CHAT 参数支持昵称、备注名、微信 ID，模糊匹配。不确定准确
 
 **daemon 无响应**：`wx daemon stop` 后重新调用任意命令自动重启。
 
-**找不到聊天**：用 `wx contacts --query` 确认昵称/备注名，或用微信 ID 直接查询。
+**找不到聊天**：用 `wx contacts --all --query` 搜索私人联系人的显示名或用户名，或用微信 ID 直接查询。
 
 **为什么只能获取 500 条消息？**：这是默认输出条数，不是硬限制。显式传 `-n` 即可，例如 `wx history "张三" -n 2000` 或 `wx export "张三" -n 2000 -o chat.md`。

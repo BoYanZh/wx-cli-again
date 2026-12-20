@@ -91,13 +91,7 @@ async fn async_run() -> Result<()> {
     eprintln!("[daemon] 预热...");
     let names_raw = query::load_names(&*db).await.unwrap_or_else(|e| {
         eprintln!("[daemon] 加载联系人失败: {}", e);
-        query::Names {
-            map: HashMap::new(),
-            md5_to_uname: HashMap::new(),
-            msg_db_keys: Vec::new(),
-            biz_msg_db_keys: Vec::new(),
-            verify_flags: HashMap::new(),
-        }
+        query::Names::default()
     });
     let mut names = names_raw;
     names.msg_db_keys = msg_db_keys;

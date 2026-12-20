@@ -56,6 +56,8 @@ pub enum Request {
         debug_source: bool,
     },
     Contacts {
+        #[serde(default)]
+        all: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         query: Option<String>,
         #[serde(default = "default_limit_50")]

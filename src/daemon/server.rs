@@ -215,8 +215,8 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
                 Err(e) => Response::err(e.to_string()),
             }
         }
-        Contacts { query, limit } => {
-            match query::q_contacts(&names_arc, query.as_deref(), limit).await {
+        Contacts { query, limit, all } => {
+            match query::q_contacts(&names_arc, query.as_deref(), limit, all).await {
                 Ok(v) => Response::ok(v),
                 Err(e) => Response::err(e.to_string()),
             }
@@ -417,13 +417,7 @@ async fn reload_config(
 
     let names_raw = super::query::load_names(db).await.unwrap_or_else(|e| {
         eprintln!("[server] reload: 加载联系人失败: {}", e);
-        Names {
-            map: Default::default(),
-            md5_to_uname: Default::default(),
-            msg_db_keys: Vec::new(),
-            biz_msg_db_keys: Vec::new(),
-            verify_flags: Default::default(),
-        }
+        Names::default()
     });
     let mut new_names = names_raw;
     new_names.msg_db_keys = msg_db_keys.clone();
@@ -447,4 +441,76 @@ async fn reload_config(
         "msg_shards": msg_db_keys.len(),
         "contacts": contact_count,
     }))
+}
+
+#[cfg(test)]
+mod contacts_tests {
+    use super::super::query::{self, Names};
+    use std::collections::HashSet;
+
+    fn fixture_names() -> Names {
+        let entries = [
+            ("wxid_alice", "Alice"),
+            ("wxid_bob", "Bob"),
+            ("wxid_cara", "Cara"),
+            ("filehelper", "File Helper"),
+            ("wxid_room@chatroom", "Room"),
+        ];
+        let mut names = Names::default();
+        names.map = entries
+            .iter()
+            .map(|(username, display)| (username.to_string(), display.to_string()))
+            .collect();
+        names.friend_usernames = ["wxid_alice", "wxid_bob", "filehelper", "wxid_room@chatroom"]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<HashSet<_>>();
+        names
+    }
+
+    fn usernames(value: &serde_json::Value) -> Vec<&str> {
+        value["contacts"]
+            .as_array()
+            .expect("contacts array")
+            .iter()
+            .map(|contact| contact["username"].as_str().expect("username"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn contacts_default_to_friends_and_all_includes_other_private_contacts() {
+        let names = fixture_names();
+
+        let friends = query::q_contacts(&names, None, usize::MAX, false)
+            .await
+            .unwrap();
+        assert_eq!(usernames(&friends).len(), 2);
+        assert!(usernames(&friends).contains(&"wxid_alice"));
+        assert!(usernames(&friends).contains(&"wxid_bob"));
+        assert!(!usernames(&friends).contains(&"filehelper"));
+        assert!(!usernames(&friends).contains(&"wxid_room@chatroom"));
+
+        let all = query::q_contacts(&names, None, usize::MAX, true)
+            .await
+            .unwrap();
+        assert_eq!(all["total"], 4);
+        assert!(usernames(&all).contains(&"wxid_cara"));
+        assert!(usernames(&all).contains(&"filehelper"));
+        assert!(!usernames(&all).contains(&"wxid_room@chatroom"));
+    }
+
+    #[tokio::test]
+    async fn contacts_query_and_limit_apply_to_the_selected_set() {
+        let names = fixture_names();
+
+        let friends = query::q_contacts(&names, Some("a"), usize::MAX, false)
+            .await
+            .unwrap();
+        assert_eq!(usernames(&friends), vec!["wxid_alice"]);
+
+        let all = query::q_contacts(&names, Some("a"), 1, true).await.unwrap();
+        assert_eq!(all["total"], 2);
+        assert_eq!(usernames(&all).len(), 1);
+        assert!(usernames(&all)[0] == "wxid_alice");
+    }
 }

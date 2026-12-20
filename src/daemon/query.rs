@@ -47,8 +47,9 @@ pub fn chat_type_of(username: &str, names: &Names) -> &'static str {
 }
 
 /// 联系人名称缓存
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Names {
+    pub friend_usernames: HashSet<String>,
     /// username -> display_name
     pub map: HashMap<String, String>,
     /// md5(username) -> username（用于从 Msg_<md5> 表名反推联系人）
@@ -229,12 +230,14 @@ pub async fn load_names(db: &DbCache) -> Result<Names> {
     let path = db.get("contact/contact.db").await?;
     let mut map = HashMap::new();
     let mut verify_flags: HashMap<String, i64> = HashMap::new();
+    let mut friend_usernames = HashSet::new();
     if let Some(p) = path {
         let p2 = p.clone();
-        let rows: Vec<(String, String, String, i64)> = tokio::task::spawn_blocking(move || {
+        let rows = tokio::task::spawn_blocking(move || {
             let conn = Connection::open(&p2).context("打开 contact.db 失败")?;
             let mut stmt =
-                conn.prepare("SELECT username, nick_name, remark, verify_flag FROM contact")?;
+                conn.prepare("SELECT username, nick_name, remark, verify_flag,
+                    (flag & 1) != 0 AND delete_flag = 0 FROM contact")?;
             let rows = stmt
                 .query_map([], |row| {
                     Ok((
@@ -242,6 +245,7 @@ pub async fn load_names(db: &DbCache) -> Result<Names> {
                         row.get::<_, String>(1).unwrap_or_default(),
                         row.get::<_, String>(2).unwrap_or_default(),
                         row.get::<_, i64>(3).unwrap_or(0),
+                        row.get::<_, bool>(4).unwrap_or(false),
                     ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -249,7 +253,10 @@ pub async fn load_names(db: &DbCache) -> Result<Names> {
         })
         .await??;
 
-        for (uname, nick, remark, vf) in rows {
+        for (uname, nick, remark, vf, is_friend) in rows {
+            if is_friend {
+                friend_usernames.insert(uname.clone());
+            }
             let display = if !remark.is_empty() {
                 remark
             } else if !nick.is_empty() {
@@ -268,6 +275,7 @@ pub async fn load_names(db: &DbCache) -> Result<Names> {
         .collect();
 
     Ok(Names {
+        friend_usernames,
         map,
         md5_to_uname,
         msg_db_keys: Vec::new(),
@@ -1211,17 +1219,20 @@ pub async fn q_search(
     Ok(json!({ "keyword": keyword, "count": paged.len(), "results": paged, "meta": meta }))
 }
 
-/// 查询联系人
-///
-/// 只返回真实联系人（`chat_type_of == "private"`）。`names.map` 是从 `contact` 表
-/// 全量加载的，里面同时包含群（`@chatroom`）、公众号（`gh_*` / `biz_*` / verify_flag != 0）、
-/// 折叠入口（`brandsessionholder` / `@placeholder_foldgroup`）以及微信内部 `@xxx` 系统账号。
-/// 这些都不应该出现在 `wx contacts` 输出里，统一走 `chat_type_of` 这条同样的真相判定。
-pub async fn q_contacts(names: &Names, query: Option<&str>, limit: usize) -> Result<Value> {
+// 一些微信内置账号也带有好友标记。
+fn is_builtin_contact(username: &str) -> bool {
+    matches!(username, "filehelper" | "weixin" | "fmessage" | "medianote" | "floatbottle"
+        | "newsapp" | "weibo" | "qqmail" | "tmessage" | "qmessage" | "qqsync" | "qqfriend"
+        | "feedsapp" | "voiceinputapp" | "masssendapp" | "notification_messages")
+}
+
+/// 默认只列好友，--all 保留原有的全部私人联系人范围。
+pub async fn q_contacts(names: &Names, query: Option<&str>, limit: usize, all: bool) -> Result<Value> {
     let mut contacts: Vec<Value> = names
         .map
         .iter()
         .filter(|(u, _)| chat_type_of(u, names) == "private")
+        .filter(|(u, _)| all || (names.friend_usernames.contains(*u) && !is_builtin_contact(u)))
         .map(|(u, d)| json!({ "username": u, "display": d }))
         .collect();
 

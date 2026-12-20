@@ -382,6 +382,8 @@ fn find_wechat_pid() -> Option<u32> {
     // Windows 没有 pgrep：用 tasklist 查 Weixin.exe（新版微信进程名）
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let out = Command::new("tasklist")
             .args([
                 "/FI",
@@ -390,6 +392,8 @@ fn find_wechat_pid() -> Option<u32> {
                 "CSV",
                 "/NH",
             ])
+            .stdin(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
             .output()
             .ok()?;
         let text = String::from_utf8_lossy(&out.stdout);

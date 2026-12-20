@@ -319,7 +319,8 @@ V2 image key 提取：
 wx contacts                  # 全部好友（按本地好友标记，排除已删除和已知内置账号）
 wx contacts --all            # 全部私人联系人，含非好友群成员等缓存记录
 wx contacts -n 50            # 只显示前 50 条
-wx contacts --query "李"     # 在好友中搜索显示名或用户名
+wx contacts --query "李"     # 搜索微信号、用户名、昵称、备注或其全拼
+wx contacts -q liming        # 即使设了备注，也能匹配原昵称和微信号（alias）
 wx contacts --all -q "李"    # 扩大到全部私人联系人
 wx members "AI交流群"        # 群成员列表
 ```

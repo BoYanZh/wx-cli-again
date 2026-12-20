@@ -46,9 +46,18 @@ pub fn chat_type_of(username: &str, names: &Names) -> &'static str {
     "private"
 }
 
+#[derive(Clone, Default)]
+struct ContactSearch {
+    alias: String,
+    nickname: String,
+    nickname_pinyin: String,
+    remark_pinyin: String,
+}
+
 /// 联系人名称缓存
 #[derive(Clone, Default)]
 pub struct Names {
+    contact_search: HashMap<String, ContactSearch>,
     pub friend_usernames: HashSet<String>,
     /// username -> display_name
     pub map: HashMap<String, String>,
@@ -231,18 +240,25 @@ pub async fn load_names(db: &DbCache) -> Result<Names> {
     let mut map = HashMap::new();
     let mut verify_flags: HashMap<String, i64> = HashMap::new();
     let mut friend_usernames = HashSet::new();
+    let mut contact_search = HashMap::new();
     if let Some(p) = path {
         let p2 = p.clone();
         let rows = tokio::task::spawn_blocking(move || {
             let conn = Connection::open(&p2).context("打开 contact.db 失败")?;
             let mut stmt =
                 conn.prepare("SELECT username, nick_name, remark, verify_flag,
-                    (flag & 1) != 0 AND delete_flag = 0 FROM contact")?;
+                    (flag & 1) != 0 AND delete_flag = 0, alias, quan_pin, remark_quan_pin
+                    FROM contact")?;
             let rows = stmt
                 .query_map([], |row| {
                     Ok((
                         row.get::<_, String>(0)?,
-                        row.get::<_, String>(1).unwrap_or_default(),
+                        ContactSearch {
+                            nickname: row.get(1).unwrap_or_default(),
+                            alias: row.get(5).unwrap_or_default(),
+                            nickname_pinyin: row.get(6).unwrap_or_default(),
+                            remark_pinyin: row.get(7).unwrap_or_default(),
+                        },
                         row.get::<_, String>(2).unwrap_or_default(),
                         row.get::<_, i64>(3).unwrap_or(0),
                         row.get::<_, bool>(4).unwrap_or(false),
@@ -253,18 +269,19 @@ pub async fn load_names(db: &DbCache) -> Result<Names> {
         })
         .await??;
 
-        for (uname, nick, remark, vf, is_friend) in rows {
+        for (uname, fields, remark, vf, is_friend) in rows {
             if is_friend {
                 friend_usernames.insert(uname.clone());
             }
             let display = if !remark.is_empty() {
                 remark
-            } else if !nick.is_empty() {
-                nick
+            } else if !fields.nickname.is_empty() {
+                fields.nickname.clone()
             } else {
                 uname.clone()
             };
             verify_flags.insert(uname.clone(), vf);
+            contact_search.insert(uname.clone(), fields);
             map.insert(uname, display);
         }
     }
@@ -275,6 +292,7 @@ pub async fn load_names(db: &DbCache) -> Result<Names> {
         .collect();
 
     Ok(Names {
+        contact_search,
         friend_usernames,
         map,
         md5_to_uname,
@@ -1228,27 +1246,26 @@ fn is_builtin_contact(username: &str) -> bool {
 
 /// 默认只列好友，--all 保留原有的全部私人联系人范围。
 pub async fn q_contacts(names: &Names, query: Option<&str>, limit: usize, all: bool) -> Result<Value> {
+    let needle = query.map(str::to_lowercase);
+    let empty = ContactSearch::default();
     let mut contacts: Vec<Value> = names
         .map
         .iter()
         .filter(|(u, _)| chat_type_of(u, names) == "private")
         .filter(|(u, _)| all || (names.friend_usernames.contains(*u) && !is_builtin_contact(u)))
-        .map(|(u, d)| json!({ "username": u, "display": d }))
+        .filter_map(|(u, d)| {
+            let fields = names.contact_search.get(u).unwrap_or(&empty);
+            if let Some(q) = &needle {
+                // 有备注时 display 是备注，仍需独立匹配原昵称。
+                let values = [u, d, &fields.alias, &fields.nickname,
+                    &fields.nickname_pinyin, &fields.remark_pinyin];
+                if !values.iter().any(|s| s.to_lowercase().contains(q)) {
+                    return None;
+                }
+            }
+            Some(json!({ "username": u, "display": d, "alias": fields.alias }))
+        })
         .collect();
-
-    if let Some(q) = query {
-        let low = q.to_lowercase();
-        contacts.retain(|c| {
-            c["display"]
-                .as_str()
-                .map(|s| s.to_lowercase().contains(&low))
-                .unwrap_or(false)
-                || c["username"]
-                    .as_str()
-                    .map(|s| s.to_lowercase().contains(&low))
-                    .unwrap_or(false)
-        });
-    }
 
     contacts.sort_by(|a, b| {
         a["display"]
@@ -1260,6 +1277,27 @@ pub async fn q_contacts(names: &Names, query: Option<&str>, limit: usize, all: b
     let total = contacts.len();
     contacts.truncate(limit);
     Ok(json!({ "contacts": contacts, "total": total }))
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn contacts_match_alias_nickname_and_pinyin_even_with_a_remark() {
+    let mut names = Names::default();
+    let id = "wxid_example";
+    names.map.insert(id.into(), "李明".into());
+    names.friend_usernames.insert(id.into());
+    names.contact_search.insert(id.into(), ContactSearch {
+        alias: "TestA0".into(),
+        nickname: "小王".into(),
+        nickname_pinyin: "XIAOWANG".into(),
+        remark_pinyin: "LIMING".into(),
+    });
+    for q in ["wxid", "esta0", "小王", "李明", "xiaowang", "liming"] {
+        let result = q_contacts(&names, Some(q), 1, false).await.unwrap();
+        assert_eq!(result["total"], 1, "{q}");
+        assert_eq!(result["contacts"][0]["alias"], "TestA0");
+        assert_eq!(result["contacts"][0]["display"], "李明");
+    }
 }
 
 // ─── 内部辅助函数 ────────────────────────────────────────────────────────────

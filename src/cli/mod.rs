@@ -323,12 +323,15 @@ enum Commands {
     Extract {
         /// 由 `wx attachments` 输出的不透明 ID（base64url 字符串）
         attachment_id: String,
-        /// 输出文件路径（绝对或相对当前工作目录均可；扩展名建议保留为 .jpg 等）
+        /// 输出文件路径（可选；省略时写入当前目录并按 `<md5>.<ext>` 自动命名）
         #[arg(short = 'o', long)]
-        output: String,
+        output: Option<String>,
         /// 目标已存在时覆盖
         #[arg(long)]
         overwrite: bool,
+        /// 不转码，直接写出解密后的原始文件（例如微信私有 wxgf）
+        #[arg(long)]
+        raw: bool,
         /// 输出 JSON（默认 YAML）
         #[arg(long)]
         json: bool,
@@ -636,8 +639,9 @@ fn dispatch(cli: Cli) -> Result<()> {
             attachment_id,
             output,
             overwrite,
+            raw,
             json,
-        } => extract::cmd_extract(attachment_id, output, overwrite, json),
+        } => extract::cmd_extract(attachment_id, output, overwrite, raw, json),
         Commands::Daemon { cmd } => daemon_cmd::cmd_daemon(cmd),
         Commands::Doctor { json, fix } => doctor::cmd_doctor(json, fix),
         Commands::Key { action } => match action {

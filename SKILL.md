@@ -273,14 +273,20 @@ wx attachments "张三"
 wx attachments "AI群" --kind image -n 100
 wx attachments "AI群" --since 2026-04-01 --until 2026-04-15
 
-# 2) 用 attachment_id 把单个资源解密写到指定路径
-wx extract <attachment_id> -o ~/Desktop/photo.jpg
+# 2) 用 attachment_id 解密（默认自动将微信私有 wxgf/HEVC 转码为通用图片）
+wx extract <attachment_id>                        # 写到当前目录，按 <md5>.<ext> 自动命名（wxgf 默认转成 .jpg）
+wx extract <attachment_id> -o ~/Desktop/photo.jpg # 指定输出路径（.png 输出 PNG，其余扩展名默认 JPEG）
 wx extract <attachment_id> -o /tmp/x.jpg --overwrite
+wx extract <attachment_id> --raw                  # 不转码，保留解密后的原始文件（如 <md5>.wxgf）
 ```
 
 `attachments` 输出每条带：`attachment_id` / `kind`（当前固定 `image`）/ `type` / `local_id` / `timestamp` / `time`，群聊里另带 `sender` 和稳定身份三件套（同上文）。命令名保留成 `attachments` 是为了后续扩到其他附件类型时不 break CLI。
 
-`extract` 报告里带：`md5` / `dat_path` / `dat_size` / `output` / `output_size` / `format`（实际识别出的图片格式：jpg / png / gif / webp / hevc 等）/ `decoder`（实际选用的解码器：`legacy_xor` / `v1_aes` / `v2`）。
+`extract` 行为说明：
+- **`-o` / `--output` 可选**：省略时写入 CLI 当前工作目录，按 `<md5>.<ext>` 自动命名（默认转码后为 `.jpg`，`--raw` 保留 `wxgf` 时为 `.wxgf`）。
+- **默认自动转码 `wxgf`**：微信 4.x 静态图解密后常为私有 `wxgf`（HEVC）容器，常见看图器与多模态模型无法直接读取。`extract` 默认通过系统 `ffmpeg` 剥离私有头并转码为 JPEG（显式传 `.png` 时转码为 PNG）；普通 JPG/PNG/GIF/WebP 不重编码。
+- **`--raw`**：跳过转码，直接写出解密后的原始字节（未安装 `ffmpeg` 时也可用 `--raw` 导出）。
+- 报告字段：`md5` / `dat_path` / `dat_size` / `output` / `output_size` / `format`（实际写出格式：jpg / png / gif / webp / hevc 等）/ `decoder`（实际选用的解码器：`legacy_xor` / `v1_aes` / `v2`）/ `transcoded`（是否经过转码），发生转码时另带 `source_format`（如 `"hevc"`）。
 
 支持的解码档位：
 - **legacy XOR**：早期单字节 XOR，无 magic（按文件首字节探测格式自动反推）
@@ -289,7 +295,7 @@ wx extract <attachment_id> -o /tmp/x.jpg --overwrite
 
 V2 image key 提取（macOS / Windows 自动；Linux 暂不支持）：
 - macOS：`kvcomm` cache（`key_<uin>_*.statistic` 文件名取 uin → `md5(str(uin) + wxid)[:16]`）+ brute-force fallback；`xor_key = uin & 0xff`
-- Windows：扫 `Weixin.exe` 内存匹配 `[A-Za-z0-9]{32|16}` 候选，按 V2 template ciphertext-block 反验
+- Windows：优先读 `%APPDATA%\Tencent\xwechat\net*\kvcomm`（及 `xwechat_files` 同级目录）的 `uin` 派生（免管理员、免进程），未命中时遍历全部 `Weixin.exe` 进程内存扫描并用 V2 模板反验，最后再用 `md5(str(uin))[:4] == wxid_suffix` 枚举兜底
 
 ### 收藏与统计
 

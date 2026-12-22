@@ -11,14 +11,22 @@ use super::transport;
 /// 写出真实图片/文件。
 pub fn cmd_extract(
     attachment_id: String,
-    output: String,
+    output: Option<String>,
     overwrite: bool,
+    raw: bool,
     json: bool,
 ) -> Result<()> {
+    let output_dir = if output.is_none() {
+        Some(std::env::current_dir()?.display().to_string())
+    } else {
+        None
+    };
     let req = Request::Extract {
         attachment_id,
         output,
+        output_dir,
         overwrite,
+        raw,
     };
     let resp = transport::send(req)?;
     print_value(&resp.data, &resolve(json))

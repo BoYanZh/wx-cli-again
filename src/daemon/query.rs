@@ -5502,8 +5502,10 @@ pub async fn q_extract(
     db: &DbCache,
     _names: &Names,
     attachment_id: &str,
-    output: &str,
+    output: Option<&str>,
+    output_dir: Option<&str>,
     overwrite: bool,
+    raw: bool,
 ) -> Result<Value> {
     use crate::attachment::{
         attachment_id::AttachmentId,
@@ -5514,18 +5516,20 @@ pub async fn q_extract(
     let id = AttachmentId::decode(attachment_id)
         .context("解析 attachment_id 失败（不是合法 base64url(json)？）")?;
 
-    let output_path = std::path::PathBuf::from(output);
-    if output_path.exists() && !overwrite {
-        anyhow::bail!(
-            "目标已存在：{}（加 --overwrite 覆盖）",
-            output_path.display()
-        );
-    }
-    if let Some(parent) = output_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .with_context(|| format!("创建输出目录失败：{}", parent.display()))?;
+    let explicit_output = output.map(std::path::PathBuf::from);
+    if let Some(ref output_path) = explicit_output {
+        if output_path.exists() && !overwrite {
+            anyhow::bail!(
+                "目标已存在：{}（加 --overwrite 覆盖）",
+                output_path.display()
+            );
+        }
+        if let Some(parent) = output_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                tokio::fs::create_dir_all(parent)
+                    .await
+                    .with_context(|| format!("创建输出目录失败：{}", parent.display()))?;
+            }
         }
     }
 
@@ -5548,7 +5552,8 @@ pub async fn q_extract(
     let resource_path2 = resource_path.clone();
     let attach_root2 = attach_root.clone();
     let wxchat_base2 = wxchat_base.clone();
-    let output_path2 = output_path.clone();
+    let explicit_output2 = explicit_output.clone();
+    let output_dir2 = output_dir.map(std::path::PathBuf::from);
 
     let report: Value = tokio::task::spawn_blocking(move || -> Result<Value> {
         let resolved = resolver::resolve_blocking(&id_for_task, &resource_path2, &attach_root2)?;
@@ -5561,6 +5566,7 @@ pub async fn q_extract(
         // 所以这里桥接时必须把 provider 的 xor_key 透传给 V2KeyMaterial。
         // 缺 key 时让 decoder 自己抛带诊断的错。
         let provider = image_key::default_provider();
+        let mut key_error: Option<String> = None;
         let key_material = if let Some(p) = provider.as_ref() {
             // 从 wxchat_base 末段拿 wxid
             let wxid = wxchat_base2
@@ -5578,6 +5584,7 @@ pub async fn q_extract(
                             "[extract] image key 提取失败 (wxid={}): {} — V2 文件将无法解码",
                             wxid, e
                         );
+                        key_error = Some(e.to_string());
                         None
                     }
                 }
@@ -5593,26 +5600,73 @@ pub async fn q_extract(
             None => V2KeyMaterial::default(),
         };
 
-        let decoded = decoder::dispatch(&dat_bytes, v2_key)?;
+        let decoded = decoder::dispatch(&dat_bytes, v2_key).map_err(|err| {
+            if key_material.is_none() && dat_bytes.starts_with(&decoder::V2_MAGIC) {
+                if let Some(reason) = key_error.as_deref() {
+                    return anyhow::anyhow!("{}: {}", err, reason);
+                }
+            }
+            err
+        })?;
+
+        let (out_bytes, out_format, transcoded, source_format) =
+            if !raw && decoded.format == "hevc" {
+                let target = explicit_output2
+                    .as_deref()
+                    .map(decoder::wxgf::target_format_for_output)
+                    .unwrap_or("jpg");
+                let jpg_or_png = decoder::wxgf::transcode_to_image(&decoded.data, target)?;
+                let detected = decoder::detect_image_format(&jpg_or_png);
+                (jpg_or_png, detected, true, Some(decoded.format))
+            } else {
+                (decoded.data, decoded.format, false, None)
+            };
+
+        let output_path2 = match explicit_output2 {
+            Some(path) => path,
+            None => {
+                let ext = if out_format == "hevc" && out_bytes.starts_with(b"wxgf") {
+                    "wxgf"
+                } else {
+                    out_format
+                };
+                let base_dir = output_dir2.unwrap_or_else(|| std::path::PathBuf::from("."));
+                std::fs::create_dir_all(&base_dir)
+                    .with_context(|| format!("创建输出目录失败：{}", base_dir.display()))?;
+                let path = base_dir.join(format!("{}.{}", resolved.md5, ext));
+                if path.exists() && !overwrite {
+                    anyhow::bail!(
+                        "目标已存在：{}（加 --overwrite 覆盖）",
+                        path.display()
+                    );
+                }
+                path
+            }
+        };
 
         // 写盘
-        std::fs::write(&output_path2, &decoded.data)
+        std::fs::write(&output_path2, &out_bytes)
             .with_context(|| format!("写出文件失败：{}", output_path2.display()))?;
 
         // 注意：不要在这里塞 `ok: true`。dispatch 会用 Response::ok(v) 包一层，
         // Response 的 `data: Value` 字段是 #[serde(flatten)] 写出的，本 payload
         // 的 `ok` 会和 Response 自带的 `ok` 在线上拼成两个同名 key，CLI 反序列化时
         // serde_json 直接报 "duplicate field"，业务请求看上去像 daemon 解析失败。
-        Ok(json!({
+        let mut payload = json!({
             "kind": id_for_task.kind.as_str(),
             "md5": resolved.md5,
             "dat_path": resolved.dat_path.display().to_string(),
             "dat_size": resolved.size,
             "output": output_path2.display().to_string(),
-            "output_size": decoded.data.len(),
-            "format": decoded.format,
+            "output_size": out_bytes.len(),
+            "format": out_format,
             "decoder": decoded.decoder,
-        }))
+            "transcoded": transcoded,
+        });
+        if let Some(src_fmt) = source_format {
+            payload["source_format"] = json!(src_fmt);
+        }
+        Ok(payload)
     })
     .await??;
 

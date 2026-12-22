@@ -29,9 +29,9 @@ pub fn decode(file_bytes: &[u8], key: V2KeyMaterial<'_>) -> Result<DecodedImage>
         bail!("V2 .dat: header magic 不匹配 V1/V2");
     }
 
-    let aes_key = key.aes_key.ok_or_else(|| {
-        anyhow!("V2 .dat: 需要 image AES key（codex 的 image_key 模块尚未填充）")
-    })?;
+    let aes_key = key
+        .aes_key
+        .ok_or_else(|| anyhow!("V2 .dat: 缺少 image AES key"))?;
 
     let aes_size = u32::from_le_bytes(file_bytes[6..10].try_into().unwrap()) as usize;
     let xor_size = u32::from_le_bytes(file_bytes[10..14].try_into().unwrap()) as usize;

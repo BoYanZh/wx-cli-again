@@ -187,11 +187,18 @@ pub enum Request {
     Extract {
         /// `Attachments` 返回的不透明 ID
         attachment_id: String,
-        /// 写入的绝对路径（daemon 直接写盘，不经 socket 传 binary）
-        output: String,
+        /// 写入路径（省略时由 daemon 按 `<output_dir>/<md5>.<ext>` 默认命名）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
+        /// 未传 `output` 时用于存放默认命名文件的目录（通常是 CLI 当前工作目录）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_dir: Option<String>,
         /// 已存在时是否覆盖
         #[serde(default)]
         overwrite: bool,
+        /// 不转码，直接写入解密后的原始字节（例如保留微信私有 wxgf）
+        #[serde(default)]
+        raw: bool,
     },
     /// 跨会话时间线（按时间合并多 chat 消息）
     Timeline {

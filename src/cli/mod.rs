@@ -7,6 +7,7 @@ pub mod doctor;
 pub mod emoticons;
 pub mod export;
 pub mod extract;
+pub mod extras;
 pub mod favorites;
 pub mod history;
 pub(crate) mod init;
@@ -67,11 +68,14 @@ enum Commands {
         #[arg(long)]
         hook_seconds: Option<u64>,
     },
-    /// 列出最近会话
+    /// 列出最近会话（含未读、草稿与隐藏状态）
     Sessions {
         /// 会话数量
         #[arg(short = 'n', long, default_value = "20")]
         limit: usize,
+        /// 仅显示有未发送草稿的会话
+        #[arg(long)]
+        drafts: bool,
         /// 输出 JSON（默认 YAML）
         #[arg(long)]
         json: bool,
@@ -321,6 +325,9 @@ enum Commands {
         /// 下载图片和封面但跳过视频文件
         #[arg(long)]
         no_video: bool,
+        /// 同时下载实况照片（LivePhoto）动态短视频
+        #[arg(long)]
+        live_photo: bool,
         /// 媒体并发下载数
         #[arg(long, default_value = "12")]
         concurrency: usize,
@@ -395,6 +402,66 @@ enum Commands {
         /// 导出目录（写出 emoticons.json 清单并下载自定义表情与表情包封面）
         #[arg(long)]
         export: Option<std::path::PathBuf>,
+        /// 输出 JSON（默认 YAML）
+        #[arg(long)]
+        json: bool,
+    },
+    /// 列出群聊与群公告（来自 contact.db chat_room_info_detail）
+    Groups {
+        /// 按群名、群主或公告关键词过滤
+        #[arg(short = 'q', long)]
+        query: Option<String>,
+        /// 仅显示有群公告的群聊
+        #[arg(long)]
+        with_announcement: bool,
+        /// 最多显示条数
+        #[arg(short = 'n', long, default_value = "50")]
+        limit: usize,
+        /// 输出 JSON（默认 YAML）
+        #[arg(long)]
+        json: bool,
+    },
+    /// 列出已关注的公众号（来自 contact.db biz_info）
+    BizAccounts {
+        /// 按公众号名称、微信号或 username 过滤
+        #[arg(short = 'q', long)]
+        query: Option<String>,
+        /// 最多显示条数
+        #[arg(short = 'n', long, default_value = "50")]
+        limit: usize,
+        /// 输出 JSON（默认 YAML）
+        #[arg(long)]
+        json: bool,
+    },
+    /// 列出群接龙记录（来自 solitaire/solitaire.db）
+    Solitaires {
+        /// 限定群聊（显示名或 @chatroom username）
+        #[arg(long)]
+        chat: Option<String>,
+        /// 按接龙标题或内容关键词过滤
+        #[arg(short = 'q', long)]
+        query: Option<String>,
+        /// 最多显示条数
+        #[arg(short = 'n', long, default_value = "50")]
+        limit: usize,
+        /// 输出 JSON（默认 YAML）
+        #[arg(long)]
+        json: bool,
+    },
+    /// 查询聊天中的转账与红包明细（来自 message_*.db wcpayinfo）
+    Payments {
+        /// 限定聊天对象（用户名、完整微信号或显示名）
+        #[arg(long)]
+        chat: Option<String>,
+        /// 起始时间 YYYY-MM-DD
+        #[arg(long)]
+        since: Option<String>,
+        /// 结束时间 YYYY-MM-DD
+        #[arg(long)]
+        until: Option<String>,
+        /// 最多显示条数
+        #[arg(short = 'n', long, default_value = "50")]
+        limit: usize,
         /// 输出 JSON（默认 YAML）
         #[arg(long)]
         json: bool,
@@ -526,8 +593,9 @@ fn dispatch(cli: Cli) -> Result<()> {
             force,
             hook_seconds,
         } => init::cmd_init(force, hook_seconds),
-        Commands::Sessions { limit, json } => sessions::cmd_sessions(
+        Commands::Sessions { limit, drafts, json } => sessions::cmd_sessions(
             limit,
+            drafts,
             OutputOpts {
                 json,
                 with_meta: base_with_meta,
@@ -677,6 +745,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             user,
             no_media,
             no_video,
+            live_photo,
             concurrency,
             json,
         } => sns_collect::cmd_sns_collect(sns_collect::CollectOpts {
@@ -687,6 +756,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             user,
             no_media,
             no_video,
+            live_photo,
             concurrency,
             json,
         }),
@@ -738,6 +808,28 @@ fn dispatch(cli: Cli) -> Result<()> {
             export,
             json,
         } => emoticons::cmd_emoticons(query, limit, export, json),
+        Commands::Groups {
+            query,
+            with_announcement,
+            limit,
+            json,
+        } => extras::cmd_groups(query, with_announcement, limit, json),
+        Commands::BizAccounts { query, limit, json } => {
+            extras::cmd_biz_accounts(query, limit, json)
+        }
+        Commands::Solitaires {
+            chat,
+            query,
+            limit,
+            json,
+        } => extras::cmd_solitaires(chat, query, limit, json),
+        Commands::Payments {
+            chat,
+            since,
+            until,
+            limit,
+            json,
+        } => extras::cmd_payments(chat, since, until, limit, json),
         Commands::Daemon { cmd } => daemon_cmd::cmd_daemon(cmd),
         Commands::Doctor { json, fix } => doctor::cmd_doctor(json, fix),
         Commands::Key { action } => match action {

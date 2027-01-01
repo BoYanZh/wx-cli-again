@@ -332,6 +332,17 @@ wx emoticons --export ./emoticons-backup         # 导出 emoticons.json 并下�
 
 同时，聊天记录里的动画表情（`type=47`）会自动根据 `emoticon.db` 里的文案还原成 `[表情: 祝福泥]`，`wx sns-collect` 也会自动把 `head_image.db` 的联系人头像导出到 `avatars/` 并在离线 `index.html` 中展示。
 
+### 群公告 / 关注公众号 / 群接龙 / 转账红包 / 会话草稿
+
+```bash
+wx sessions --drafts                             # 列出有未发送草稿的会话（session.db）
+wx groups --with-announcement                    # 列出带群公告的群聊（contact.db chat_room_info_detail）
+wx biz-accounts -q "科技"                        # 列出已关注公众号（contact.db biz_info）
+wx solitaires --chat "车友群"                    # 列出群接龙及参与条目（solitaire.db）
+wx payments --since 2026-01-01                   # 汇总聊天中的转账与红包明细（wcpayinfo）
+wx sns-collect --live-photo                      # 收集朋友圈时顺带下载实况照片（LivePhoto）动态短视频
+```
+
 ### 联系人 & 群组
 
 ```bash

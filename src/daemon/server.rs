@@ -195,9 +195,10 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
         Ping | ReloadConfig => unreachable!(),
         Sessions {
             limit,
+            drafts_only,
             with_meta,
             debug_source,
-        } => match query::q_sessions(db, &names_arc, limit, with_meta, debug_source).await {
+        } => match query::q_sessions(db, &names_arc, limit, drafts_only, with_meta, debug_source).await {
             Ok(v) => Response::ok(v),
             Err(e) => Response::err(e.to_string()),
         },
@@ -460,6 +461,35 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
                 Err(e) => Response::err(e.to_string()),
             }
         }
+        Groups {
+            query,
+            with_announcement,
+            limit,
+        } => match query::q_groups(db, &names_arc, query.as_deref(), with_announcement, limit).await {
+            Ok(v) => Response::ok(v),
+            Err(e) => Response::err(e.to_string()),
+        },
+        BizAccounts { query, limit } => {
+            match query::q_biz_accounts(db, &names_arc, query.as_deref(), limit).await {
+                Ok(v) => Response::ok(v),
+                Err(e) => Response::err(e.to_string()),
+            }
+        }
+        Solitaires { chat, query, limit } => {
+            match query::q_solitaires(db, &names_arc, chat.as_deref(), query.as_deref(), limit).await {
+                Ok(v) => Response::ok(v),
+                Err(e) => Response::err(e.to_string()),
+            }
+        }
+        Payments {
+            chat,
+            since,
+            until,
+            limit,
+        } => match query::q_payments(db, &names_arc, chat.as_deref(), since, until, limit).await {
+            Ok(v) => Response::ok(v),
+            Err(e) => Response::err(e.to_string()),
+        },
     }
 }
 
@@ -615,12 +645,12 @@ mod contacts_tests {
                     flag INTEGER, delete_flag INTEGER, alias TEXT,
                     quan_pin TEXT, remark_quan_pin TEXT,
                     pin_yin_initial TEXT, remark_pin_yin_initial TEXT,
-                    encrypt_username TEXT
+                    encrypt_username TEXT, description TEXT
                 );
                 INSERT INTO contact VALUES (
                     'wxid_new', '小新', '新备注', 0, 1, 0, 'new_alias',
                     'XIAOXIN', 'XINBEIZHU', 'XX', 'XBZ',
-                    'v3_enc_sample@stranger'
+                    'v3_enc_sample@stranger', '测试描述'
                 );",
             )
             .unwrap();

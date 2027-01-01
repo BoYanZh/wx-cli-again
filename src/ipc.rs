@@ -11,6 +11,8 @@ pub enum Request {
         #[serde(default = "default_limit_20")]
         limit: usize,
         #[serde(default, skip_serializing_if = "is_false")]
+        drafts_only: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
         with_meta: bool,
         #[serde(default, skip_serializing_if = "is_false")]
         debug_source: bool,
@@ -232,6 +234,42 @@ pub enum Request {
     Emoticons {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         query: Option<String>,
+        #[serde(default = "default_limit_50")]
+        limit: usize,
+    },
+    /// 群聊列表与群公告（来自 contact.db chat_room + chat_room_info_detail）
+    Groups {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        with_announcement: bool,
+        #[serde(default = "default_limit_50")]
+        limit: usize,
+    },
+    /// 已关注公众号列表（来自 contact.db biz_info）
+    BizAccounts {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+        #[serde(default = "default_limit_50")]
+        limit: usize,
+    },
+    /// 群接龙记录（来自 solitaire/solitaire.db）
+    Solitaires {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chat: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+        #[serde(default = "default_limit_50")]
+        limit: usize,
+    },
+    /// 聊天里的转账与红包明细（来自 message_*.db wcpayinfo）
+    Payments {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chat: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        since: Option<i64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        until: Option<i64>,
         #[serde(default = "default_limit_50")]
         limit: usize,
     },

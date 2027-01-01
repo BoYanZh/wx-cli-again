@@ -54,6 +54,7 @@ struct ContactSearch {
     remark_pinyin: String,
     nickname_pinyin_initial: String,
     remark_pinyin_initial: String,
+    description: String,
 }
 
 /// 联系人名称缓存
@@ -264,7 +265,7 @@ pub async fn load_names(db: &DbCache) -> Result<Names> {
             let mut stmt = conn.prepare(
                 "SELECT username, nick_name, remark, verify_flag,
                     (flag & 1) != 0 AND delete_flag = 0, alias, quan_pin, remark_quan_pin,
-                    pin_yin_initial, remark_pin_yin_initial, encrypt_username
+                    pin_yin_initial, remark_pin_yin_initial, encrypt_username, description
                     FROM contact",
             )?;
             let rows = stmt
@@ -278,6 +279,7 @@ pub async fn load_names(db: &DbCache) -> Result<Names> {
                             remark_pinyin: row.get(7).unwrap_or_default(),
                             nickname_pinyin_initial: row.get(8).unwrap_or_default(),
                             remark_pinyin_initial: row.get(9).unwrap_or_default(),
+                            description: row.get(11).unwrap_or_default(),
                         },
                         row.get::<_, String>(2).unwrap_or_default(),
                         row.get::<_, i64>(3).unwrap_or(0),
@@ -377,11 +379,12 @@ async fn load_emoticon_captions(db: &DbCache) -> HashMap<String, String> {
     .unwrap_or_default()
 }
 
-/// 查询最近会话列表
+/// 查询最近会话列表（含未读数、草稿、隐藏状态）
 pub async fn q_sessions(
     db: &DbCache,
     names: &Names,
     limit: usize,
+    drafts_only: bool,
     with_meta: bool,
     debug_source: bool,
 ) -> Result<Value> {
@@ -392,16 +395,25 @@ pub async fn q_sessions(
 
     let path2 = path.clone();
     let limit_val = limit;
-    let rows: Vec<(String, i64, Vec<u8>, i64, i64, String, String)> =
+    let rows: Vec<(String, i64, Vec<u8>, i64, i64, String, String, String, i64)> =
         tokio::task::spawn_blocking(move || {
             let conn = Connection::open(&path2)?;
-            let mut stmt = conn.prepare(
+            let sql = if drafts_only {
                 "SELECT username, unread_count, summary, last_timestamp,
-                    last_msg_type, last_msg_sender, last_sender_display_name
-             FROM SessionTable
-             WHERE last_timestamp > 0
-             ORDER BY last_timestamp DESC LIMIT ?",
-            )?;
+                        last_msg_type, last_msg_sender, last_sender_display_name,
+                        draft, is_hidden
+                 FROM SessionTable
+                 WHERE draft != ''
+                 ORDER BY last_timestamp DESC LIMIT ?"
+            } else {
+                "SELECT username, unread_count, summary, last_timestamp,
+                        last_msg_type, last_msg_sender, last_sender_display_name,
+                        draft, is_hidden
+                 FROM SessionTable
+                 WHERE last_timestamp > 0
+                 ORDER BY last_timestamp DESC LIMIT ?"
+            };
+            let mut stmt = conn.prepare(sql)?;
             let rows = stmt
                 .query_map([limit_val as i64], |row| {
                     Ok((
@@ -412,6 +424,8 @@ pub async fn q_sessions(
                         row.get::<_, i64>(4).unwrap_or(0),
                         row.get::<_, String>(5).unwrap_or_default(),
                         row.get::<_, String>(6).unwrap_or_default(),
+                        row.get::<_, String>(7).unwrap_or_default(),
+                        row.get::<_, i64>(8).unwrap_or(0),
                     ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -421,7 +435,9 @@ pub async fn q_sessions(
 
     let mut results = Vec::new();
     let mut group_nickname_cache: HashMap<String, HashMap<String, String>> = HashMap::new();
-    for (username, unread, summary_bytes, ts, msg_type, sender, sender_name) in rows {
+    for (username, unread, summary_bytes, ts, msg_type, sender, sender_name, draft, is_hidden) in
+        rows
+    {
         let display = names.display(&username);
         let chat_type = chat_type_of(&username, names);
         let is_group = chat_type == "group";
@@ -444,7 +460,7 @@ pub async fn q_sessions(
             String::new()
         };
 
-        results.push(json!({
+        let mut row = json!({
             "chat": display,
             "username": username,
             "is_group": is_group,
@@ -455,7 +471,14 @@ pub async fn q_sessions(
             "summary": summary,
             "timestamp": ts,
             "time": fmt_time(ts, "%m-%d %H:%M"),
-        }));
+        });
+        if !draft.is_empty() {
+            row["draft"] = Value::String(draft);
+        }
+        if is_hidden != 0 {
+            row["is_hidden"] = Value::Bool(true);
+        }
+        results.push(row);
     }
     let latest_ts = results
         .first()
@@ -713,7 +736,7 @@ pub async fn q_timeline(
     let per_chat = timeline_per_chat(needed);
 
     // 1) 取最近会话作候选（有 cap，不扫 200）
-    let sess = q_sessions(db, names, sess_cap, false, false).await?;
+    let sess = q_sessions(db, names, sess_cap, false, false, false).await?;
     let mut sessions = sess
         .get("sessions")
         .and_then(|v| v.as_array())
@@ -1361,6 +1384,7 @@ pub async fn q_contacts(names: &Names, query: Option<&str>, limit: usize, all: b
                     &fields.remark_pinyin,
                     &fields.nickname_pinyin_initial,
                     &fields.remark_pinyin_initial,
+                    &fields.description,
                 ];
                 if !values.iter().any(|s| s.to_lowercase().contains(q)) {
                     return None;
@@ -1374,6 +1398,9 @@ pub async fn q_contacts(names: &Names, query: Option<&str>, limit: usize, all: b
             }
             if !fields.nickname.is_empty() && fields.nickname != *d {
                 item.insert("nickname".into(), json!(fields.nickname));
+            }
+            if !fields.description.is_empty() {
+                item.insert("description".into(), json!(fields.description));
             }
             Some(Value::Object(item))
         })
@@ -1398,13 +1425,15 @@ async fn contacts_match_alias_nickname_and_pinyin_even_with_a_remark() {
     let id = "wxid_example";
     names.map.insert(id.into(), "李明".into());
     names.friend_usernames.insert(id.into());
+    let nickname_pinyin = "XIAOWANG".into();
     names.contact_search.insert(id.into(), ContactSearch {
         alias: "TestA0".into(),
         nickname: "小王".into(),
-        nickname_pinyin: "XIAOWANG".into(),
+        nickname_pinyin,
         remark_pinyin: "LIMING".into(),
         nickname_pinyin_initial: "XW".into(),
         remark_pinyin_initial: "LM".into(),
+        description: String::new(),
     });
     for q in ["wxid", "esta0", "小王", "李明", "xiaowang", "liming", "xw", "lm"] {
         let result = q_contacts(&names, Some(q), 1, false).await.unwrap();
@@ -2770,7 +2799,71 @@ fn parse_appmsg_dom(text: &str) -> Option<String> {
     match atype.as_str() {
         "6" => Some(format_file_appmsg(appmsg, &title)),
         "19" => Some(format_record_appmsg(appmsg, &title)),
+        "2000" => Some(format_transfer_appmsg(appmsg, &title)),
+        "2001" => Some(format_red_packet_appmsg(appmsg, &title)),
         _ => None,
+    }
+}
+
+fn transfer_status_label(subtype: i64) -> &'static str {
+    match subtype {
+        1 => "发起转账",
+        3 => "已收款",
+        4 => "已退还",
+        7 => "待收款",
+        8 => "已收款",
+        _ => "转账",
+    }
+}
+
+fn parse_amount_yuan(fee_desc: &str) -> Option<f64> {
+    let cleaned: String = fee_desc
+        .chars()
+        .filter(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    if cleaned.is_empty() {
+        None
+    } else {
+        cleaned.parse::<f64>().ok()
+    }
+}
+
+fn format_transfer_appmsg<'a, 'input>(appmsg: Node<'a, 'input>, title: &str) -> String {
+    let pay = xml_child(appmsg, "wcpayinfo");
+    let fee = pay
+        .and_then(|p| xml_text(xml_child(p, "feedesc")))
+        .unwrap_or_default();
+    let memo = pay
+        .and_then(|p| xml_text(xml_child(p, "pay_memo")))
+        .unwrap_or_default();
+    let subtype = pay
+        .and_then(|p| xml_text(xml_child(p, "paysubtype")))
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
+    let status = transfer_status_label(subtype);
+    let mut out = if fee.is_empty() {
+        format!("[转账] {}", if title.is_empty() { status } else { title })
+    } else {
+        format!("[转账 {}] ({})", fee, status)
+    };
+    if !memo.is_empty() {
+        out.push_str(&format!(" {}", memo));
+    }
+    out
+}
+
+fn format_red_packet_appmsg<'a, 'input>(appmsg: Node<'a, 'input>, title: &str) -> String {
+    let pay = xml_child(appmsg, "wcpayinfo");
+    let greeting = pay
+        .and_then(|p| {
+            xml_text(xml_child(p, "sendertitle"))
+                .or_else(|| xml_text(xml_child(p, "receivertitle")))
+        })
+        .unwrap_or_else(|| title.to_string());
+    if greeting.is_empty() {
+        "[红包]".into()
+    } else {
+        format!("[红包] {}", greeting)
     }
 }
 
@@ -4575,7 +4668,7 @@ pub async fn q_sns_notifications(
     let path = db.get("sns/sns.db").await?.context("无法解密 sns.db")?;
 
     let path2 = path.clone();
-    type Row = (i64, i64, i64, i64, String, String, String);
+    type Row = (i64, i64, i64, i64, String, String, String, String, String);
     let rows: Vec<Row> = tokio::task::spawn_blocking(move || {
         let conn = Connection::open(&path2)?;
         let mut clauses: Vec<&str> = Vec::new();
@@ -4597,7 +4690,8 @@ pub async fn q_sns_notifications(
             format!("WHERE {}", clauses.join(" AND "))
         };
         let sql = format!(
-            "SELECT local_id, create_time, type, feed_id, from_username, from_nickname, content
+            "SELECT local_id, create_time, type, feed_id, from_username, from_nickname, content,
+                    to_username, to_nickname
              FROM SnsMessage_tmp3 {} ORDER BY create_time DESC LIMIT ?",
             where_clause
         );
@@ -4615,6 +4709,8 @@ pub async fn q_sns_notifications(
                     row.get::<_, String>(4).unwrap_or_default(),
                     row.get::<_, String>(5).unwrap_or_default(),
                     row.get::<_, String>(6).unwrap_or_default(),
+                    row.get::<_, String>(7).unwrap_or_default(),
+                    row.get::<_, String>(8).unwrap_or_default(),
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -4671,7 +4767,7 @@ pub async fn q_sns_notifications(
     .await??;
 
     let mut out = Vec::with_capacity(rows.len());
-    for (_local_id, ct, _typ, fid, from_u, from_nick, content) in rows {
+    for (_local_id, ct, _typ, fid, from_u, from_nick, content, to_u, to_nick) in rows {
         let kind = if content.trim().is_empty() {
             "like"
         } else {
@@ -4688,7 +4784,7 @@ pub async fn q_sns_notifications(
         } else {
             names.display(&feed_author_u)
         };
-        out.push(json!({
+        let mut item = json!({
             "type": kind,
             "time": fmt_time(ct, "%m-%d %H:%M"),
             "timestamp": ct,
@@ -4699,7 +4795,19 @@ pub async fn q_sns_notifications(
             "feed_author_username": feed_author_u,
             "feed_author": feed_author_display,
             "feed_preview": feed_preview,
-        }));
+        });
+        if !to_u.is_empty() {
+            item["to_username"] = Value::String(to_u.clone());
+            let to_disp = if !to_nick.is_empty() {
+                to_nick
+            } else {
+                names.display(&to_u)
+            };
+            item["to_nickname"] = Value::String(to_disp);
+        } else if !to_nick.is_empty() {
+            item["to_nickname"] = Value::String(to_nick);
+        }
+        out.push(item);
     }
     let total = out.len();
     Ok(json!({ "notifications": out, "total": total }))
@@ -4808,6 +4916,18 @@ fn parse_media_from_timeline(timeline: Node) -> Vec<Value> {
                 "video_duration",
                 xml_text(xml_child(media, "videoDuration")).and_then(|v| v.parse::<i64>().ok()),
             );
+            if let Some(live_media) =
+                xml_child(media, "LivePhoto").and_then(|lp| xml_child(lp, "liveMedia"))
+            {
+                let lp_url = xml_child(live_media, "url");
+                let lp_enc = xml_child(live_media, "enc");
+                insert_media_string(&mut out, "live_photo_url", xml_text(lp_url));
+                insert_media_string(
+                    &mut out,
+                    "live_photo_enc_key",
+                    xml_attr(lp_enc, "key").or_else(|| xml_attr(lp_url, "key")),
+                );
+            }
 
             Value::Object(out)
         })
@@ -6572,6 +6692,520 @@ pub async fn q_emoticons(
     .await?
 }
 
+/// 列出群聊与群公告（来自 `contact/contact.db` 的 `chat_room` + `chat_room_info_detail` + `chatroom_member`）。
+pub async fn q_groups(
+    db: &DbCache,
+    names: &Names,
+    query: Option<&str>,
+    with_announcement: bool,
+    limit: usize,
+) -> Result<Value> {
+    let path = db
+        .get("contact/contact.db")
+        .await?
+        .context("无法解密 contact/contact.db")?;
+    let needle = query.map(|q| q.trim().to_lowercase()).filter(|s| !s.is_empty());
+    let names_clone = names.clone();
+
+    tokio::task::spawn_blocking(move || -> Result<Value> {
+        let conn = Connection::open(&path).context("打开 contact.db 失败")?;
+
+        let mut member_counts: HashMap<i64, i64> = HashMap::new();
+        if let Ok(mut stmt) =
+            conn.prepare("SELECT room_id, COUNT(*) FROM chatroom_member GROUP BY room_id")
+        {
+            if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
+            {
+                for (rid, cnt) in rows.flatten() {
+                    member_counts.insert(rid, cnt);
+                }
+            }
+        }
+
+        let mut details: HashMap<String, (String, String, i64)> = HashMap::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT username_, announcement_, announcement_editor_, announcement_publish_time_
+             FROM chat_room_info_detail",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0).unwrap_or_default(),
+                    r.get::<_, String>(1).unwrap_or_default(),
+                    r.get::<_, String>(2).unwrap_or_default(),
+                    r.get::<_, i64>(3).unwrap_or(0),
+                ))
+            }) {
+                for (uname, ann, editor, ts) in rows.flatten() {
+                    details.insert(uname, (ann, editor, ts));
+                }
+            }
+        }
+
+        let mut groups: Vec<(bool, i64, Value)> = Vec::new();
+        let mut stmt = conn.prepare("SELECT id, username, owner FROM chat_room")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0).unwrap_or(0),
+                r.get::<_, String>(1).unwrap_or_default(),
+                r.get::<_, String>(2).unwrap_or_default(),
+            ))
+        })?;
+
+        for (rid, uname, owner) in rows.flatten() {
+            let display = names_clone.display(&uname);
+            let owner_display = if owner.is_empty() {
+                String::new()
+            } else {
+                names_clone.display(&owner)
+            };
+            let (ann, editor, ann_ts) = details.remove(&uname).unwrap_or_default();
+            let ann_trimmed = ann.trim().to_string();
+            if with_announcement && ann_trimmed.is_empty() {
+                continue;
+            }
+            if let Some(ref q) = needle {
+                let hay = format!("{display}\n{uname}\n{owner_display}\n{ann_trimmed}").to_lowercase();
+                if !hay.contains(q) {
+                    continue;
+                }
+            }
+            let member_count = member_counts.get(&rid).copied().unwrap_or(0);
+            let mut obj = serde_json::Map::new();
+            obj.insert("username".into(), json!(uname));
+            obj.insert("display".into(), json!(display));
+            obj.insert("member_count".into(), json!(member_count));
+            if !owner.is_empty() {
+                obj.insert("owner".into(), json!(owner));
+                obj.insert("owner_display".into(), json!(owner_display));
+            }
+            if !ann_trimmed.is_empty() {
+                obj.insert("announcement".into(), json!(ann_trimmed));
+                if !editor.is_empty() {
+                    obj.insert("announcement_editor".into(), json!(editor));
+                    obj.insert(
+                        "announcement_editor_display".into(),
+                        json!(names_clone.display(&editor)),
+                    );
+                }
+                if ann_ts > 0 {
+                    obj.insert("announcement_timestamp".into(), json!(ann_ts));
+                    obj.insert(
+                        "announcement_time".into(),
+                        json!(fmt_time(ann_ts, "%Y-%m-%d %H:%M")),
+                    );
+                }
+            }
+            groups.push((!ann_trimmed.is_empty(), ann_ts, Value::Object(obj)));
+        }
+
+        // 有公告且最近发布的排前面，其次按成员数/名称稳定排序
+        groups.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| {
+                    b.2["member_count"]
+                        .as_i64()
+                        .unwrap_or(0)
+                        .cmp(&a.2["member_count"].as_i64().unwrap_or(0))
+                })
+        });
+        let total = groups.len();
+        let list: Vec<Value> = groups.into_iter().take(limit).map(|(_, _, v)| v).collect();
+        Ok(json!({ "groups": list, "total": total }))
+    })
+    .await?
+}
+
+/// 列出已关注的公众号（来自 `contact/contact.db` 的 `biz_info`）。
+pub async fn q_biz_accounts(
+    db: &DbCache,
+    names: &Names,
+    query: Option<&str>,
+    limit: usize,
+) -> Result<Value> {
+    let path = db
+        .get("contact/contact.db")
+        .await?
+        .context("无法解密 contact/contact.db")?;
+    let needle = query.map(|q| q.trim().to_lowercase()).filter(|s| !s.is_empty());
+    let names_clone = names.clone();
+
+    tokio::task::spawn_blocking(move || -> Result<Value> {
+        let conn = Connection::open(&path).context("打开 contact.db 失败")?;
+        let mut stmt = conn.prepare(
+            "SELECT username, type, brand_icon_url, home_url FROM biz_info ORDER BY username ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0).unwrap_or_default(),
+                r.get::<_, i64>(1).unwrap_or(0),
+                r.get::<_, String>(2).unwrap_or_default(),
+                r.get::<_, String>(3).unwrap_or_default(),
+            ))
+        })?;
+
+        let mut accounts: Vec<Value> = Vec::new();
+        for (uname, btype, icon_url, home_url) in rows.flatten() {
+            let display = names_clone.display(&uname);
+            let alias = names_clone
+                .contact_search
+                .get(&uname)
+                .map(|f| f.alias.as_str())
+                .unwrap_or("");
+            if let Some(ref q) = needle {
+                let hay = format!("{display}\n{uname}\n{alias}").to_lowercase();
+                if !hay.contains(q) {
+                    continue;
+                }
+            }
+            let mut obj = serde_json::Map::new();
+            obj.insert("username".into(), json!(uname));
+            obj.insert("display".into(), json!(display));
+            if !alias.is_empty() {
+                obj.insert("alias".into(), json!(alias));
+            }
+            obj.insert("type".into(), json!(btype));
+            if !icon_url.is_empty() {
+                obj.insert("brand_icon_url".into(), json!(icon_url));
+            }
+            if !home_url.is_empty() {
+                obj.insert("home_url".into(), json!(home_url));
+            }
+            accounts.push(Value::Object(obj));
+        }
+
+        accounts.sort_by(|a, b| {
+            a["display"]
+                .as_str()
+                .unwrap_or("")
+                .cmp(b["display"].as_str().unwrap_or(""))
+        });
+        let total = accounts.len();
+        accounts.truncate(limit);
+        Ok(json!({ "accounts": accounts, "total": total }))
+    })
+    .await?
+}
+
+fn parse_solitaire_entries(content: &str) -> Vec<String> {
+    content
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            let mut chars = line.chars().peekable();
+            let mut digits = 0usize;
+            while chars.peek().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+                chars.next();
+                digits += 1;
+            }
+            digits > 0 && matches!(chars.next(), Some('.') | Some('、') | Some(')'))
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+/// 列出群接龙记录（来自 `solitaire/solitaire.db` 的 `Solitaire_<md5>` 表）。
+pub async fn q_solitaires(
+    db: &DbCache,
+    names: &Names,
+    chat: Option<&str>,
+    query: Option<&str>,
+    limit: usize,
+) -> Result<Value> {
+    let path = db
+        .get("solitaire/solitaire.db")
+        .await?
+        .context("无法解密 solitaire/solitaire.db（请确认 all_keys.json 包含该 DB 的密钥）")?;
+
+    let target_uname = match chat {
+        Some(c) => Some(
+            resolve_username(c, names)?
+                .with_context(|| format!("找不到联系人/群聊: {}", c))?,
+        ),
+        None => None,
+    };
+    let needle = query.map(|q| q.trim().to_lowercase()).filter(|s| !s.is_empty());
+    let md5_map = names.md5_to_uname.clone();
+    let names_clone = names.clone();
+
+    tokio::task::spawn_blocking(move || -> Result<Value> {
+        let conn = Connection::open(&path).context("打开 solitaire.db 失败")?;
+        let tables: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Solitaire_%'")?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .filter_map(|r| r.ok())
+            .filter(|name| {
+                !name.starts_with("SolitaireFold_") && !name.starts_with("SolitaireValid_")
+            })
+            .collect();
+
+        let mut items: Vec<(i64, Value)> = Vec::new();
+        for tname in tables {
+            let md5_hex = tname.strip_prefix("Solitaire_").unwrap_or("");
+            let uname = md5_map
+                .get(md5_hex)
+                .cloned()
+                .unwrap_or_else(|| md5_hex.to_string());
+            if let Some(ref want) = target_uname {
+                if &uname != want {
+                    continue;
+                }
+            }
+            let display = names_clone.display(&uname);
+            let sql = format!(
+                "SELECT header, footer, content, active_time FROM [{tname}] ORDER BY active_time DESC"
+            );
+            let Ok(mut stmt) = conn.prepare(&sql) else {
+                continue;
+            };
+            let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0).unwrap_or_default(),
+                    r.get::<_, String>(1).unwrap_or_default(),
+                    r.get::<_, String>(2).unwrap_or_default(),
+                    r.get::<_, i64>(3).unwrap_or(0),
+                ))
+            }) else {
+                continue;
+            };
+            for (header, footer, content, active_time) in rows.flatten() {
+                if let Some(ref q) = needle {
+                    let hay = format!("{display}\n{header}\n{content}").to_lowercase();
+                    if !hay.contains(q) {
+                        continue;
+                    }
+                }
+                let entries = parse_solitaire_entries(&content);
+                let mut obj = serde_json::Map::new();
+                obj.insert("chat".into(), json!(display));
+                obj.insert("username".into(), json!(uname));
+                obj.insert("header".into(), json!(header));
+                if !footer.is_empty() {
+                    obj.insert("footer".into(), json!(footer));
+                }
+                obj.insert("content".into(), json!(content));
+                obj.insert("entry_count".into(), json!(entries.len()));
+                obj.insert("entries".into(), json!(entries));
+                obj.insert("timestamp".into(), json!(active_time));
+                obj.insert("time".into(), json!(fmt_time(active_time, "%Y-%m-%d %H:%M")));
+                items.push((active_time, Value::Object(obj)));
+            }
+        }
+
+        items.sort_by_key(|(ts, _)| std::cmp::Reverse(*ts));
+        let total = items.len();
+        let list: Vec<Value> = items.into_iter().take(limit).map(|(_, v)| v).collect();
+        Ok(json!({ "solitaires": list, "total": total }))
+    })
+    .await?
+}
+
+fn parse_payment_record(xml: &str) -> Option<Value> {
+    let doc = Document::parse(xml).ok()?;
+    let appmsg = doc.descendants().find(|n| n.has_tag_name("appmsg"))?;
+    let atype = xml_text(xml_child(appmsg, "type"))?;
+    let pay = xml_child(appmsg, "wcpayinfo")?;
+
+    match atype.as_str() {
+        "2000" => {
+            let fee_desc = xml_text(xml_child(pay, "feedesc")).unwrap_or_default();
+            let amount_yuan = parse_amount_yuan(&fee_desc);
+            let subtype = xml_text(xml_child(pay, "paysubtype"))
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0);
+            let memo = xml_text(xml_child(pay, "pay_memo")).unwrap_or_default();
+            let mut obj = serde_json::Map::new();
+            obj.insert("kind".into(), json!("transfer"));
+            obj.insert("pay_subtype".into(), json!(subtype));
+            obj.insert("status".into(), json!(transfer_status_label(subtype)));
+            if !fee_desc.is_empty() {
+                obj.insert("fee_desc".into(), json!(fee_desc));
+            }
+            if let Some(amt) = amount_yuan {
+                obj.insert("amount_yuan".into(), json!(amt));
+            }
+            if !memo.is_empty() {
+                obj.insert("memo".into(), json!(memo));
+            }
+            Some(Value::Object(obj))
+        }
+        "2001" => {
+            let title = xml_text(xml_child(pay, "sendertitle"))
+                .or_else(|| xml_text(xml_child(pay, "receivertitle")))
+                .or_else(|| xml_text(xml_child(appmsg, "title")))
+                .unwrap_or_default();
+            let mut obj = serde_json::Map::new();
+            obj.insert("kind".into(), json!("red_packet"));
+            if !title.is_empty() {
+                obj.insert("title".into(), json!(title));
+            }
+            Some(Value::Object(obj))
+        }
+        _ => None,
+    }
+}
+
+/// 查询聊天中的转账与红包明细（来自 `message_*.db` 中 `local_type=49` 且含 `wcpayinfo` 的记录）。
+pub async fn q_payments(
+    db: &DbCache,
+    names: &Names,
+    chat: Option<&str>,
+    since: Option<i64>,
+    until: Option<i64>,
+    limit: usize,
+) -> Result<Value> {
+    let target_uname = match chat {
+        Some(c) => Some(
+            resolve_username(c, names)?
+                .with_context(|| format!("找不到联系人/群聊: {}", c))?,
+        ),
+        None => None,
+    };
+
+    let mut items: Vec<(i64, Value)> = Vec::new();
+    let shards_to_scan: Vec<(String, Option<String>)> = if let Some(ref uname) = target_uname {
+        let (shards, _) = find_msg_shards(db, names, uname, since, until).await?;
+        shards
+            .into_iter()
+            .map(|s| (s.rel_key, Some(s.table)))
+            .collect()
+    } else {
+        names
+            .msg_db_keys
+            .iter()
+            .cloned()
+            .map(|k| (k, None))
+            .collect()
+    };
+
+    for (rel_key, only_table) in shards_to_scan {
+        let Some((conn, _)) = db.open_query_conn(&rel_key).await? else {
+            continue;
+        };
+        let md5_map = names.md5_to_uname.clone();
+        let names_map = names.map.clone();
+        let names_clone = names.clone();
+        let target_u = target_uname.clone();
+
+        let shard_rows: Vec<(i64, Value)> = tokio::task::spawn_blocking(move || -> Result<Vec<(i64, Value)>> {
+            let id2u = load_id2u(&conn);
+            let tables: Vec<String> = match only_table {
+                Some(t) => vec![t],
+                None => conn
+                    .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Msg_%'")?
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .filter_map(|r| r.ok())
+                    .collect(),
+            };
+
+            let mut found = Vec::new();
+            let empty_gn = HashMap::new();
+            for tname in tables {
+                let md5_hex = tname.strip_prefix("Msg_").unwrap_or("");
+                let uname = target_u
+                    .clone()
+                    .or_else(|| md5_map.get(md5_hex).cloned())
+                    .unwrap_or_else(|| md5_hex.to_string());
+                let is_group = uname.contains("@chatroom");
+                let chat_display = names_clone.display(&uname);
+
+                let mut clauses = vec!["(local_type & 4294967295) = 49".to_string()];
+                let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
+                if let Some(s) = since {
+                    clauses.push("create_time >= ?".into());
+                    params.push(Box::new(s));
+                }
+                if let Some(u) = until {
+                    clauses.push("create_time <= ?".into());
+                    params.push(Box::new(u));
+                }
+                let sql = format!(
+                    "SELECT local_id, create_time, real_sender_id, message_content, WCDB_CT_message_content
+                     FROM [{tname}] WHERE {} ORDER BY create_time DESC",
+                    clauses.join(" AND ")
+                );
+                let params_ref: Vec<&dyn rusqlite::types::ToSql> =
+                    params.iter().map(|p| p.as_ref()).collect();
+                let Ok(mut stmt) = conn.prepare(&sql) else {
+                    continue;
+                };
+                let Ok(rows) = stmt.query_map(params_ref.as_slice(), |r| {
+                    Ok((
+                        r.get::<_, i64>(0).unwrap_or(0),
+                        r.get::<_, i64>(1).unwrap_or(0),
+                        r.get::<_, i64>(2).unwrap_or(0),
+                        get_content_bytes(r, 3),
+                        r.get::<_, i64>(4).unwrap_or(0),
+                    ))
+                }) else {
+                    continue;
+                };
+                for (local_id, ts, real_sender_id, content_bytes, ct) in rows.flatten() {
+                    let raw = decompress_message(&content_bytes, ct);
+                    let xml = if is_group && raw.contains(":\n") {
+                        raw.splitn(2, ":\n").nth(1).unwrap_or(&raw)
+                    } else {
+                        &raw
+                    };
+                    if !xml.contains("<wcpayinfo") {
+                        continue;
+                    }
+                    let Some(mut rec) = parse_payment_record(xml) else {
+                        continue;
+                    };
+                    let sender = sender_label(
+                        real_sender_id,
+                        &raw,
+                        is_group,
+                        &uname,
+                        &id2u,
+                        &names_map,
+                        &empty_gn,
+                    );
+                    if let Some(obj) = rec.as_object_mut() {
+                        obj.insert("chat".into(), json!(chat_display));
+                        obj.insert("username".into(), json!(uname));
+                        obj.insert("sender".into(), json!(sender));
+                        obj.insert("local_id".into(), json!(local_id));
+                        obj.insert("timestamp".into(), json!(ts));
+                        obj.insert("time".into(), json!(fmt_time(ts, "%Y-%m-%d %H:%M")));
+                    }
+                    found.push((ts, rec));
+                }
+            }
+            Ok(found)
+        })
+        .await??;
+        items.extend(shard_rows);
+    }
+
+    items.sort_by_key(|(ts, _)| std::cmp::Reverse(*ts));
+    let mut total_transfers = 0usize;
+    let mut total_red_packets = 0usize;
+    let mut sum_transfer_yuan = 0.0f64;
+    for (_, rec) in &items {
+        match rec.get("kind").and_then(|v| v.as_str()) {
+            Some("transfer") => {
+                total_transfers += 1;
+                if let Some(amt) = rec.get("amount_yuan").and_then(|v| v.as_f64()) {
+                    sum_transfer_yuan += amt;
+                }
+            }
+            Some("red_packet") => total_red_packets += 1,
+            _ => {}
+        }
+    }
+    let total = items.len();
+    let list: Vec<Value> = items.into_iter().take(limit).map(|(_, v)| v).collect();
+    Ok(json!({
+        "total": total,
+        "total_transfers": total_transfers,
+        "total_red_packets": total_red_packets,
+        "sum_transfer_yuan": (sum_transfer_yuan * 100.0).round() / 100.0,
+        "payments": list,
+    }))
+}
+
 #[cfg(test)]
 mod biz_tests {
     use super::*;
@@ -7420,5 +8054,29 @@ mod sns_tests {
         assert_eq!(std::fs::read(out_dir.join("clip.mp4")).unwrap(), b"\x00\x00\x00\x1cftypisom");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_payment_and_solitaire_helpers() {
+        let transfer_xml = r#"<msg><appmsg><type>2000</type><title>微信转账</title><wcpayinfo><paysubtype>3</paysubtype><feedesc>￥128.50</feedesc><pay_memo>饭钱</pay_memo></wcpayinfo></appmsg></msg>"#;
+        assert_eq!(
+            parse_appmsg(transfer_xml).as_deref(),
+            Some("[转账 ￥128.50] (已收款) 饭钱")
+        );
+        let rec = parse_payment_record(transfer_xml).unwrap();
+        assert_eq!(rec["kind"], "transfer");
+        assert_eq!(rec["amount_yuan"], 128.5);
+        assert_eq!(rec["status"], "已收款");
+        assert_eq!(rec["memo"], "饭钱");
+
+        let rp_xml = r#"<msg><appmsg><type>2001</type><wcpayinfo><sendertitle>新年快乐</sendertitle></wcpayinfo></appmsg></msg>"#;
+        assert_eq!(parse_appmsg(rp_xml).as_deref(), Some("[红包] 新年快乐"));
+        assert_eq!(parse_payment_record(rp_xml).unwrap()["kind"], "red_packet");
+
+        let sol = "#接龙\n周末活动\n\n1. Alice\n2. Bob\n3、Charlie";
+        assert_eq!(
+            parse_solitaire_entries(sol),
+            vec!["1. Alice", "2. Bob", "3、Charlie"]
+        );
     }
 }

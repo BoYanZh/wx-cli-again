@@ -281,10 +281,15 @@ wx attachments "AI群" --kind file --kind video --since 2026-04-01
 # 2) 提取单个附件（图片自动解密，视频/文件自动复制并保留原文件名）
 wx extract <attachment_id>
 
-# 3) 联系人头像（head_image.db）与表情包（emoticon.db）
+# 3) 联系人头像（head_image.db）、表情包（emoticon.db）与扩展能力
 wx avatars --user "张三" -o ./avatars
 wx emoticons -q "关键词"
 wx emoticons --export ./emoticons-backup
+wx sessions --drafts                             # 未发送草稿会话
+wx groups --with-announcement                    # 群聊与群公告
+wx biz-accounts                                  # 已关注公众号列表
+wx solitaires --chat "群名"                      # 群接龙记录
+wx payments --since 2026-01-01                   # 聊天转账/红包汇总
 ```
 
 

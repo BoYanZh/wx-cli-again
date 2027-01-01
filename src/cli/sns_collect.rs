@@ -34,6 +34,7 @@ pub struct CollectOpts {
     pub user: Option<String>,
     pub no_media: bool,
     pub no_video: bool,
+    pub live_photo: bool,
     pub concurrency: usize,
     pub json: bool,
 }
@@ -123,7 +124,7 @@ pub fn cmd_sns_collect(opts: CollectOpts) -> Result<()> {
     let mut media_failed = 0usize;
 
     if !opts.no_media && !target_tids.is_empty() {
-        let jobs = build_media_jobs(&target_tids, &merged, opts.no_video);
+        let jobs = build_media_jobs(&target_tids, &merged, opts.no_video, opts.live_photo);
         if !jobs.is_empty() {
             eprintln!(
                 "[sns-collect] 共 {} 条帖子，待处理媒体 {} 项（并发 {}）...",
@@ -252,6 +253,7 @@ fn build_media_jobs(
     tids: &[i64],
     merged: &HashMap<i64, Value>,
     no_video: bool,
+    live_photo: bool,
 ) -> Vec<MediaJob> {
     let mut jobs = Vec::new();
     for &tid in tids {
@@ -320,6 +322,26 @@ fn build_media_jobs(
                         fallback_url: if url.is_some() { thumb_url } else { None },
                         fallback_key: thumb_key,
                     });
+                }
+                // 可选下载实况照片（LivePhoto）动态短视频
+                if live_photo && !no_video {
+                    let lp_url = m
+                        .get("live_photo_url")
+                        .and_then(|v| v.as_str())
+                        .and_then(|u| build_cdn_url(Some(u), None, None));
+                    if lp_url.is_some() {
+                        let lp_key = parse_u64_field(m, "live_photo_enc_key");
+                        jobs.push(MediaJob {
+                            tid,
+                            month: month.clone(),
+                            stem: format!("{feed_id}_{idx}_live"),
+                            is_video: true,
+                            primary_url: lp_url,
+                            primary_key: lp_key,
+                            fallback_url: None,
+                            fallback_key: 0,
+                        });
+                    }
                 }
             } else if thumb_url.is_some() {
                 // 链接/音乐等条目：只收封面缩略图，不拉取 HTML 网页

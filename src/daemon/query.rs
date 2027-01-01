@@ -4716,8 +4716,66 @@ struct ParsedPost {
     link_url: String,
     link_desc: String,
     finder_feed: Option<Value>,
+    app_name: String,
+    music: Option<Value>,
     media: Vec<Value>,
     location: String,
+    location_detail: Option<Value>,
+}
+
+fn parse_location_detail(timeline: Node) -> (String, Option<Value>) {
+    let Some(loc) = xml_child(timeline, "location") else {
+        return (String::new(), None);
+    };
+    let poi_name = xml_attr(Some(loc), "poiName");
+    let city = xml_attr(Some(loc), "city");
+    let country = xml_attr(Some(loc), "country");
+    let poi_address = xml_attr(Some(loc), "poiAddress");
+    // 微信 XML 的 location 属性把经纬度写反了：latitude 实际是经度，longitude 实际是纬度
+    let lng = xml_attr(Some(loc), "latitude")
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| *v != 0.0);
+    let lat = xml_attr(Some(loc), "longitude")
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| *v != 0.0);
+
+    let display = poi_name
+        .clone()
+        .or_else(|| city.clone())
+        .unwrap_or_default();
+
+    let mut detail = serde_json::Map::new();
+    insert_media_string(&mut detail, "country", country);
+    insert_media_string(&mut detail, "city", city);
+    insert_media_string(&mut detail, "poi_name", poi_name);
+    insert_media_string(&mut detail, "poi_address", poi_address);
+    if let (Some(lat), Some(lng)) = (lat, lng) {
+        detail.insert("lat".into(), json!(lat));
+        detail.insert("lng".into(), json!(lng));
+    }
+    let detail_val = if detail.is_empty() {
+        None
+    } else {
+        Some(Value::Object(detail))
+    };
+    (display, detail_val)
+}
+
+fn parse_music_share(content_obj: Node) -> Option<Value> {
+    let ms = xml_child(content_obj, "musicShareItem")?;
+    let mut out = serde_json::Map::new();
+    insert_media_string(&mut out, "singer", xml_text(xml_child(ms, "mvSingerName")));
+    insert_media_string(&mut out, "album", xml_text(xml_child(ms, "mvAlbumName")));
+    insert_media_i64(
+        &mut out,
+        "duration_ms",
+        xml_text(xml_child(ms, "musicDuration")).and_then(|v| v.parse::<i64>().ok()),
+    );
+    if out.is_empty() {
+        None
+    } else {
+        Some(Value::Object(out))
+    }
 }
 
 fn parse_finder_feed(content_obj: Node) -> Option<Value> {
@@ -4753,6 +4811,7 @@ fn parse_post_xml_fallback(tid: i64, user_name_column: &str, content: &str) -> P
         user_name_column.to_string()
     };
     let location = extract_xml_attr(content, "location", "poiName")
+        .or_else(|| extract_xml_attr(content, "location", "city"))
         .map(|s| unescape_html(&s))
         .unwrap_or_default();
 
@@ -4766,8 +4825,11 @@ fn parse_post_xml_fallback(tid: i64, user_name_column: &str, content: &str) -> P
         link_url: String::new(),
         link_desc: String::new(),
         finder_feed: None,
+        app_name: String::new(),
+        music: None,
         media: Vec::new(),
         location,
+        location_detail: None,
     }
 }
 
@@ -4799,9 +4861,9 @@ fn parse_post_xml(tid: i64, user_name_column: &str, content: &str) -> ParsedPost
         user_name_column.to_string()
     };
     let media = parse_media_from_timeline(timeline);
-    let location = xml_child(timeline, "location")
-        .and_then(|n| n.attribute("poiName"))
-        .map(str::to_string)
+    let (location, location_detail) = parse_location_detail(timeline);
+    let app_name = xml_child(timeline, "appInfo")
+        .and_then(|ai| xml_text(xml_child(ai, "appName")))
         .unwrap_or_default();
 
     let content_obj = xml_child(timeline, "ContentObject");
@@ -4827,6 +4889,7 @@ fn parse_post_xml(tid: i64, user_name_column: &str, content: &str) -> ParsedPost
         )
     };
     let finder_feed = content_obj.and_then(parse_finder_feed);
+    let music = content_obj.and_then(parse_music_share);
 
     ParsedPost {
         tid,
@@ -4838,8 +4901,11 @@ fn parse_post_xml(tid: i64, user_name_column: &str, content: &str) -> ParsedPost
         link_url,
         link_desc,
         finder_feed,
+        app_name,
+        music,
         media,
         location,
+        location_detail,
     }
 }
 
@@ -4871,9 +4937,18 @@ fn post_to_value(p: ParsedPost, names: &Names) -> Value {
     if let Some(ff) = p.finder_feed {
         obj.insert("finder_feed".into(), ff);
     }
+    if !p.app_name.is_empty() {
+        obj.insert("app_name".into(), json!(p.app_name));
+    }
+    if let Some(music) = p.music {
+        obj.insert("music".into(), music);
+    }
     obj.insert("media_count".into(), json!(p.media.len() as i64));
     obj.insert("media".into(), json!(p.media));
     obj.insert("location".into(), json!(p.location));
+    if let Some(loc_detail) = p.location_detail {
+        obj.insert("location_detail".into(), loc_detail);
+    }
     Value::Object(obj)
 }
 
@@ -6501,5 +6576,33 @@ mod sns_tests {
         assert_eq!(pv.media[0]["id"], "999");
         assert_eq!(pv.media[0]["enc_key"], "1437086259");
         assert_eq!(pv.media[0]["video_md5"], "vmd5");
+
+        let xml_loc_app = r#"
+<TimelineObject>
+  <createTime>1798777600</createTime>
+  <username>wxid_u3</username>
+  <location city="上海市" country="中国" latitude="121.4431" longitude="31.2335" poiAddress="常德路800号" />
+  <appInfo><appName>哔哩哔哩</appName></appInfo>
+  <ContentObject>
+    <type>4</type>
+    <musicShareItem>
+      <mvSingerName>Lana Del Rey</mvSingerName>
+      <mvAlbumName>Born To Die</mvAlbumName>
+      <musicDuration>227000</musicDuration>
+    </musicShareItem>
+  </ContentObject>
+</TimelineObject>
+"#;
+        let pl = parse_post_xml(102, "", xml_loc_app);
+        assert_eq!(pl.location, "上海市");
+        let ld = pl.location_detail.as_ref().unwrap();
+        assert_eq!(ld["country"], "中国");
+        assert_eq!(ld["poi_address"], "常德路800号");
+        assert!((ld["lat"].as_f64().unwrap() - 31.2335).abs() < 1e-4);
+        assert!((ld["lng"].as_f64().unwrap() - 121.4431).abs() < 1e-4);
+        assert_eq!(pl.app_name, "哔哩哔哩");
+        let mu = pl.music.as_ref().unwrap();
+        assert_eq!(mu["singer"], "Lana Del Rey");
+        assert_eq!(mu["album"], "Born To Die");
     }
 }

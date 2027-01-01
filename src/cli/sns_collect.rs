@@ -619,6 +619,19 @@ fn write_monthly_markdown(out_dir: &Path, posts: &[Value]) -> Result<Vec<String>
                 }
             }
 
+            if let Some(app) = p.get("app_name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                buf.push_str(&format!("> 来源：{app}\n\n"));
+            }
+
+            if let Some(mu) = p.get("music").and_then(|v| v.as_object()) {
+                let singer = mu.get("singer").and_then(|v| v.as_str()).unwrap_or("");
+                let album = mu.get("album").and_then(|v| v.as_str()).unwrap_or("");
+                let parts: Vec<&str> = [singer, album].into_iter().filter(|s| !s.is_empty()).collect();
+                if !parts.is_empty() {
+                    buf.push_str(&format!("> 音乐：{}\n\n", parts.join(" · ")));
+                }
+            }
+
             if let Some(locals) = p.get("local_media").and_then(|v| v.as_array()) {
                 for rel_v in locals {
                     let Some(rel) = rel_v.as_str() else { continue };
@@ -658,6 +671,9 @@ fn write_html_viewer(out_dir: &Path, posts: &[Value]) -> Result<()> {
                 "author_username",
                 "content",
                 "location",
+                "location_detail",
+                "app_name",
+                "music",
                 "link_title",
                 "link_url",
                 "finder_feed",
@@ -683,9 +699,11 @@ fn write_html_viewer(out_dir: &Path, posts: &[Value]) -> Result<()> {
     std::fs::write(&data_tmp, data_js)?;
     std::fs::rename(&data_tmp, &data_path)?;
 
+    let ver = Local::now().timestamp();
+    let html_body = HTML_VIEWER_TEMPLATE.replace("__DATA_VER__", &ver.to_string());
     let html_path = out_dir.join("index.html");
     let html_tmp = out_dir.join("index.html.tmp");
-    std::fs::write(&html_tmp, HTML_VIEWER_TEMPLATE)?;
+    std::fs::write(&html_tmp, html_body)?;
     std::fs::rename(&html_tmp, &html_path)?;
     Ok(())
 }
@@ -721,10 +739,13 @@ const HTML_VIEWER_TEMPLATE: &str = r#"<!doctype html>
   article { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
   .meta { display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; margin-bottom: 8px; }
   .author { font-weight: 600; color: var(--accent); font-size: 15px; cursor: pointer; max-width: 100%; overflow-wrap: anywhere; }
-  .time, .loc { font-size: 12px; color: var(--muted); }
+  .time, .loc, .app-tag { font-size: 12px; color: var(--muted); }
+  .loc-link { color: var(--muted); text-decoration: none; }
+  .loc-link:hover { color: var(--link); text-decoration: underline; }
+  .app-tag { padding: 1px 6px; border-radius: 999px; background: var(--chip); }
   .content { white-space: pre-wrap; word-break: break-word; line-height: 1.6; font-size: 14px; margin: 0 0 10px; }
   .card-link { display: block; padding: 10px 12px; border-radius: 8px; background: var(--chip); color: var(--link); text-decoration: none; font-size: 13px; margin-bottom: 10px; word-break: break-all; }
-  .finder { padding: 10px 12px; border-radius: 8px; background: var(--chip); font-size: 13px; color: var(--muted); margin-bottom: 10px; }
+  .finder, .music { padding: 10px 12px; border-radius: 8px; background: var(--chip); font-size: 13px; color: var(--muted); margin-bottom: 10px; }
   .grid { display: grid; gap: 6px; grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .grid.one { grid-template-columns: minmax(0, 360px); }
   .grid.two { grid-template-columns: repeat(2, minmax(0, 240px)); }
@@ -732,16 +753,21 @@ const HTML_VIEWER_TEMPLATE: &str = r#"<!doctype html>
   .grid.one img { aspect-ratio: auto; max-height: 460px; object-fit: contain; }
   video { width: 100%; max-width: 480px; max-height: 480px; border-radius: 8px; background: #000; display: block; margin-top: 6px; }
   .more { margin: 16px auto; display: block; padding: 10px 24px; cursor: pointer; background: var(--card); }
-  #lightbox { position: fixed; inset: 0; background: rgba(0,0,0,0.88); display: none; align-items: center; justify-content: center; z-index: 100; padding: 20px; }
+  #lightbox { position: fixed; inset: 0; background: rgba(0,0,0,0.9); display: none; align-items: center; justify-content: center; z-index: 100; padding: 20px; user-select: none; }
   #lightbox.open { display: flex; }
-  #lightbox img { max-width: 95vw; max-height: 95vh; object-fit: contain; border-radius: 6px; }
+  #lightbox img { max-width: 90vw; max-height: 88vh; object-fit: contain; border-radius: 6px; }
+  .lb-nav { position: fixed; top: 50%; transform: translateY(-50%); background: rgba(255,255,255,0.14); color: #fff; border: none; font-size: 28px; width: 46px; height: 64px; border-radius: 10px; cursor: pointer; display: none; align-items: center; justify-content: center; }
+  .lb-nav:hover { background: rgba(255,255,255,0.28); }
+  #lbPrev { left: 16px; }
+  #lbNext { right: 16px; }
+  #lbCounter { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); color: #fff; background: rgba(0,0,0,0.55); padding: 4px 12px; border-radius: 999px; font-size: 13px; display: none; }
 </style>
 </head>
 <body>
 <header>
   <div class="bar">
     <h1>朋友圈归档</h1>
-    <input id="q" type="search" placeholder="搜索正文 / 作者 / 链接 / 地点...">
+    <input id="q" type="search" placeholder="搜索正文 / 作者 / 链接 / 地点 / 来源...">
     <select id="month"><option value="">全部月份</option></select>
     <select id="author"><option value="">全部联系人</option></select>
     <label class="chk"><input id="hasMedia" type="checkbox"> 仅看含图/视频</label>
@@ -750,8 +776,13 @@ const HTML_VIEWER_TEMPLATE: &str = r#"<!doctype html>
 </header>
 <main id="feed"></main>
 <button id="more" class="more" style="display:none">加载更多</button>
-<div id="lightbox"><img id="lbImg" alt=""></div>
-<script src="posts_data.js"></script>
+<div id="lightbox">
+  <button id="lbPrev" class="lb-nav" aria-label="上一张">‹</button>
+  <img id="lbImg" alt="">
+  <button id="lbNext" class="lb-nav" aria-label="下一张">›</button>
+  <div id="lbCounter"></div>
+</div>
+<script src="posts_data.js?v=__DATA_VER__"></script>
 <script>
 const POSTS = window.__WX_SNS_POSTS__ || [];
 const PAGE = 50;
@@ -766,6 +797,29 @@ const statsEl = document.getElementById('stats');
 const moreEl = document.getElementById('more');
 const lb = document.getElementById('lightbox');
 const lbImg = document.getElementById('lbImg');
+const lbPrev = document.getElementById('lbPrev');
+const lbNext = document.getElementById('lbNext');
+const lbCounter = document.getElementById('lbCounter');
+let lbList = [], lbIndex = 0;
+
+function showLightbox(list, index) {
+  lbList = list;
+  lbIndex = ((index % list.length) + list.length) % list.length;
+  lbImg.src = lbList[lbIndex];
+  const multi = lbList.length > 1;
+  lbPrev.style.display = multi ? 'flex' : 'none';
+  lbNext.style.display = multi ? 'flex' : 'none';
+  lbCounter.style.display = multi ? 'block' : 'none';
+  if (multi) lbCounter.textContent = `${lbIndex + 1} / ${lbList.length}（← → 切换）`;
+  lb.classList.add('open');
+}
+function stepLightbox(delta) {
+  if (!lb.classList.contains('open') || lbList.length <= 1) return;
+  showLightbox(lbList, lbIndex + delta);
+}
+lbPrev.onclick = e => { e.stopPropagation(); stepLightbox(-1); };
+lbNext.onclick = e => { e.stopPropagation(); stepLightbox(1); };
+lbImg.onclick = e => e.stopPropagation();
 
 const months = [...new Set(POSTS.map(p => (p.time || '').slice(0, 7)).filter(Boolean))].sort().reverse();
 for (const m of months) { const o = document.createElement('option'); o.value = o.textContent = m; mEl.appendChild(o); }
@@ -806,7 +860,27 @@ function renderCard(p) {
   au.onclick = () => { aEl.value = rawAuthor; applyFilter(); };
   const tm = document.createElement('span'); tm.className = 'time'; tm.textContent = p.time || '';
   meta.append(au, tm);
-  if (p.location) { const loc = document.createElement('span'); loc.className = 'loc'; loc.textContent = '📍 ' + p.location; meta.append(loc); }
+  if (p.location) {
+    const ld = p.location_detail || {};
+    const tipParts = [ld.country, ld.city, ld.poi_address].filter(Boolean);
+    if (ld.lat != null && ld.lng != null) tipParts.push(`${ld.lat.toFixed(4)}, ${ld.lng.toFixed(4)}`);
+    if (ld.lat != null && ld.lng != null) {
+      const a = document.createElement('a'); a.className = 'loc loc-link';
+      a.href = `https://www.google.com/maps?q=${ld.lat},${ld.lng}`;
+      a.target = '_blank'; a.rel = 'noreferrer';
+      a.textContent = '📍 ' + p.location;
+      if (tipParts.length) a.title = tipParts.join(' · ');
+      meta.append(a);
+    } else {
+      const loc = document.createElement('span'); loc.className = 'loc'; loc.textContent = '📍 ' + p.location;
+      if (tipParts.length) loc.title = tipParts.join(' · ');
+      meta.append(loc);
+    }
+  }
+  if (p.app_name) {
+    const tag = document.createElement('span'); tag.className = 'app-tag'; tag.textContent = p.app_name;
+    meta.append(tag);
+  }
   art.append(meta);
 
   if (p.content) {
@@ -821,6 +895,11 @@ function renderCard(p) {
     const parts = [p.finder_feed.nickname, p.finder_feed.desc].filter(Boolean);
     f.textContent = '🎬 视频号：' + parts.join(' — '); art.append(f);
   }
+  if (p.music) {
+    const m = document.createElement('div'); m.className = 'music';
+    const parts = [p.music.singer, p.music.album].filter(Boolean);
+    m.textContent = '🎵 ' + parts.join(' · '); art.append(m);
+  }
 
   const locals = p.local_media || [];
   const videos = locals.filter(r => r.endsWith('.mp4'));
@@ -830,11 +909,11 @@ function renderCard(p) {
   if (imgs.length) {
     const g = document.createElement('div');
     g.className = 'grid' + (imgs.length === 1 ? ' one' : imgs.length === 2 || imgs.length === 4 ? ' two' : '');
-    for (const src of imgs) {
+    imgs.forEach((src, idx) => {
       const im = document.createElement('img'); im.loading = 'lazy'; im.src = src; im.alt = '';
-      im.onclick = () => { lbImg.src = src; lb.classList.add('open'); };
+      im.onclick = () => showLightbox(imgs, idx);
       g.append(im);
-    }
+    });
     art.append(g);
   }
   for (const vsrc of videos) {
@@ -865,7 +944,13 @@ function applyFilter() {
     if (a && (p.author || '未知') !== a) return false;
     if (hm && !(p.local_media && p.local_media.length)) return false;
     if (q) {
-      const hay = [p.author, p.content, p.link_title, p.location, p.finder_feed && p.finder_feed.nickname, p.finder_feed && p.finder_feed.desc].filter(Boolean).join('\n').toLowerCase();
+      const ld = p.location_detail || {};
+      const hay = [
+        p.author, p.content, p.link_title, p.location, p.app_name,
+        ld.country, ld.city, ld.poi_address,
+        p.music && p.music.singer, p.music && p.music.album,
+        p.finder_feed && p.finder_feed.nickname, p.finder_feed && p.finder_feed.desc,
+      ].filter(Boolean).join('\n').toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
@@ -878,7 +963,12 @@ qEl.oninput = () => { clearTimeout(timer); timer = setTimeout(applyFilter, 120);
 mEl.onchange = aEl.onchange = hmEl.onchange = applyFilter;
 moreEl.onclick = appendMore;
 lb.onclick = () => lb.classList.remove('open');
-document.onkeydown = e => { if (e.key === 'Escape') lb.classList.remove('open'); };
+document.onkeydown = e => {
+  if (!lb.classList.contains('open')) return;
+  if (e.key === 'Escape') lb.classList.remove('open');
+  else if (e.key === 'ArrowLeft') { e.preventDefault(); stepLightbox(-1); }
+  else if (e.key === 'ArrowRight') { e.preventDefault(); stepLightbox(1); }
+};
 applyFilter();
 </script>
 </body>

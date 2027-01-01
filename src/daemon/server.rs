@@ -600,11 +600,13 @@ mod contacts_tests {
                     username TEXT, nick_name TEXT, remark TEXT, verify_flag INTEGER,
                     flag INTEGER, delete_flag INTEGER, alias TEXT,
                     quan_pin TEXT, remark_quan_pin TEXT,
-                    pin_yin_initial TEXT, remark_pin_yin_initial TEXT
+                    pin_yin_initial TEXT, remark_pin_yin_initial TEXT,
+                    encrypt_username TEXT
                 );
                 INSERT INTO contact VALUES (
                     'wxid_new', '小新', '新备注', 0, 1, 0, 'new_alias',
-                    'XIAOXIN', 'XINBEIZHU', 'XX', 'XBZ'
+                    'XIAOXIN', 'XINBEIZHU', 'XX', 'XBZ',
+                    'v3_enc_sample@stranger'
                 );",
             )
             .unwrap();
@@ -639,6 +641,7 @@ mod contacts_tests {
 
         let refreshed = super::current_names(&db, &names_lock).await;
         assert_eq!(refreshed.display("wxid_new"), "新备注");
+        assert_eq!(refreshed.display("v3_enc_sample@stranger"), "新备注");
         assert!(refreshed.friend_usernames.contains("wxid_new"));
         assert_eq!(refreshed.contact_mtime_sig, (db_mt, 0));
         assert_eq!(refreshed.msg_db_keys, vec!["message/message_0.db"]);

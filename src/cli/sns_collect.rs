@@ -713,13 +713,14 @@ const HTML_VIEWER_TEMPLATE: &str = r#"<!doctype html>
   .bar { max-width: 820px; margin: 0 auto; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
   .bar h1 { font-size: 16px; margin: 0 8px 0 0; white-space: nowrap; }
   input, select, button { font: inherit; font-size: 13px; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg); color: var(--text); }
-  input[type="search"] { flex: 1 1 200px; }
+  select { max-width: 190px; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
+  input[type="search"] { flex: 1 1 200px; min-width: 160px; }
   label.chk { display: flex; align-items: center; gap: 4px; font-size: 13px; color: var(--muted); cursor: pointer; }
   .stats { max-width: 820px; margin: 8px auto 0; font-size: 12px; color: var(--muted); }
   main { max-width: 820px; margin: 16px auto 48px; padding: 0 12px; display: flex; flex-direction: column; gap: 12px; }
   article { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
   .meta { display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; margin-bottom: 8px; }
-  .author { font-weight: 600; color: var(--accent); font-size: 15px; cursor: pointer; }
+  .author { font-weight: 600; color: var(--accent); font-size: 15px; cursor: pointer; max-width: 100%; overflow-wrap: anywhere; }
   .time, .loc { font-size: 12px; color: var(--muted); }
   .content { white-space: pre-wrap; word-break: break-word; line-height: 1.6; font-size: 14px; margin: 0 0 10px; }
   .card-link { display: block; padding: 10px 12px; border-radius: 8px; background: var(--chip); color: var(--link); text-decoration: none; font-size: 13px; margin-bottom: 10px; word-break: break-all; }
@@ -768,17 +769,41 @@ const lbImg = document.getElementById('lbImg');
 
 const months = [...new Set(POSTS.map(p => (p.time || '').slice(0, 7)).filter(Boolean))].sort().reverse();
 for (const m of months) { const o = document.createElement('option'); o.value = o.textContent = m; mEl.appendChild(o); }
+
+function isStrangerId(name) {
+  return name.endsWith('@stranger') || (name.startsWith('v3_') && name.length > 40);
+}
+function formatAuthor(name, maxLen = 20) {
+  const s = name || '未知';
+  if (isStrangerId(s)) {
+    const core = s.replace(/@stranger$/, '');
+    return `陌生人 (…${core.slice(-6)})`;
+  }
+  return s.length > maxLen ? s.slice(0, maxLen - 1) + '…' : s;
+}
+
 const authorCounts = new Map();
 for (const p of POSTS) { const a = p.author || '未知'; authorCounts.set(a, (authorCounts.get(a) || 0) + 1); }
-for (const [a, c] of [...authorCounts.entries()].sort((x, y) => y[1] - x[1])) {
-  const o = document.createElement('option'); o.value = a; o.textContent = `${a} (${c})`; aEl.appendChild(o);
+const sortedAuthors = [...authorCounts.entries()].sort((x, y) => {
+  const sx = isStrangerId(x[0]) ? 1 : 0, sy = isStrangerId(y[0]) ? 1 : 0;
+  return sx - sy || y[1] - x[1] || x[0].localeCompare(y[0]);
+});
+for (const [a, c] of sortedAuthors) {
+  const o = document.createElement('option');
+  o.value = a;
+  o.title = a;
+  o.textContent = `${formatAuthor(a)} (${c})`;
+  aEl.appendChild(o);
 }
 
 function renderCard(p) {
   const art = document.createElement('article');
   const meta = document.createElement('div'); meta.className = 'meta';
-  const au = document.createElement('span'); au.className = 'author'; au.textContent = p.author || '未知';
-  au.onclick = () => { aEl.value = p.author || '未知'; applyFilter(); };
+  const rawAuthor = p.author || '未知';
+  const au = document.createElement('span'); au.className = 'author';
+  au.textContent = formatAuthor(rawAuthor, 40);
+  au.title = rawAuthor;
+  au.onclick = () => { aEl.value = rawAuthor; applyFilter(); };
   const tm = document.createElement('span'); tm.className = 'time'; tm.textContent = p.time || '';
   meta.append(au, tm);
   if (p.location) { const loc = document.createElement('span'); loc.className = 'loc'; loc.textContent = '📍 ' + p.location; meta.append(loc); }

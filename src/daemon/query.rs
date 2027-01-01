@@ -65,6 +65,8 @@ pub struct Names {
     pub contact_mtime_sig: (u64, u64),
     /// username -> display_name
     pub map: HashMap<String, String>,
+    /// encrypt_username（如 v3_...@stranger）-> username，用于朋友圈陌生人作者反查显示名
+    encrypt_to_uname: HashMap<String, String>,
     /// md5(username) -> username（用于从 Msg_<md5> 表名反推联系人）
     pub md5_to_uname: HashMap<String, String>,
     /// 消息 DB 的相对路径列表（message/message_N.db）
@@ -86,10 +88,15 @@ struct MessageShard {
 
 impl Names {
     pub fn display(&self, username: &str) -> String {
-        self.map
-            .get(username)
-            .cloned()
-            .unwrap_or_else(|| username.to_string())
+        if let Some(d) = self.map.get(username) {
+            return d.clone();
+        }
+        if let Some(real_uname) = self.encrypt_to_uname.get(username) {
+            if let Some(d) = self.map.get(real_uname) {
+                return d.clone();
+            }
+        }
+        username.to_string()
     }
 
     /// 是否被微信官方标了认证/服务号 flag。未在 contact 表中的 username 返回 false。
@@ -244,6 +251,7 @@ pub async fn load_names(db: &DbCache) -> Result<Names> {
     let contact_mtime_sig = db.source_mtime_sig("contact/contact.db");
     let path = db.get("contact/contact.db").await?;
     let mut map = HashMap::new();
+    let mut encrypt_to_uname = HashMap::new();
     let mut verify_flags: HashMap<String, i64> = HashMap::new();
     let mut friend_usernames = HashSet::new();
     let mut contact_search = HashMap::new();
@@ -254,7 +262,7 @@ pub async fn load_names(db: &DbCache) -> Result<Names> {
             let mut stmt = conn.prepare(
                 "SELECT username, nick_name, remark, verify_flag,
                     (flag & 1) != 0 AND delete_flag = 0, alias, quan_pin, remark_quan_pin,
-                    pin_yin_initial, remark_pin_yin_initial
+                    pin_yin_initial, remark_pin_yin_initial, encrypt_username
                     FROM contact",
             )?;
             let rows = stmt
@@ -272,6 +280,7 @@ pub async fn load_names(db: &DbCache) -> Result<Names> {
                         row.get::<_, String>(2).unwrap_or_default(),
                         row.get::<_, i64>(3).unwrap_or(0),
                         row.get::<_, bool>(4).unwrap_or(false),
+                        row.get::<_, String>(10).unwrap_or_default(),
                     ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -279,9 +288,12 @@ pub async fn load_names(db: &DbCache) -> Result<Names> {
         })
         .await??;
 
-        for (uname, fields, remark, vf, is_friend) in rows {
+        for (uname, fields, remark, vf, is_friend, enc_uname) in rows {
             if is_friend {
                 friend_usernames.insert(uname.clone());
+            }
+            if !enc_uname.is_empty() {
+                encrypt_to_uname.insert(enc_uname, uname.clone());
             }
             let display = if !remark.is_empty() {
                 remark
@@ -306,6 +318,7 @@ pub async fn load_names(db: &DbCache) -> Result<Names> {
         friend_usernames,
         contact_mtime_sig,
         map,
+        encrypt_to_uname,
         md5_to_uname,
         msg_db_keys: Vec::new(),
         biz_msg_db_keys: Vec::new(),

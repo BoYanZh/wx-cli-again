@@ -289,22 +289,22 @@ wx biz-articles --json | jq '.[].url'             # 下游消费 URL
 
 每条返回：`account` / `account_username` / `title` / `url` / `digest` / `cover_url` / `time` / `timestamp` / `recv_time_str`。多图文推送会展开成多行。
 
-### 附件提取（图片）
+### 附件提取（图片 / 视频 / 文件）
 
-聊天里的附件本体存在 `xwechat_files/<wxid>/msg/attach/...` 下的 `.dat` 文件，需要按消息所在 `message_resource.db` 的 md5 + 平台相关 image key 解码才能拿到原图。
+聊天里的图片存在 `xwechat_files/<wxid>/msg/attach/...` 下的 `.dat` 文件，视频和文件则通过 `hardlink/hardlink.db` 索引到 `msg/video/` 与 `msg/file/` 下的明文原文件。
 
 ```bash
-# 1) 列出会话里的图片附件，先拿到不透明的 attachment_id
+# 1) 列出会话里的附件，先拿到不透明的 attachment_id（支持 image / video / file / all）
 wx attachments "张三"
-wx attachments "AI群" --kind image -n 100
-wx attachments "AI群" --since 2026-04-01 --until 2026-04-15
+wx attachments "AI群" --kind all -n 100
+wx attachments "AI群" --kind file --kind video --since 2026-04-01
 
-# 2) 把单个 attachment_id 解密写出去（扩展名建议保留 .jpg / .mp4 等）
+# 2) 提取单个 attachment_id（图片自动解密；视频/文件保留原文件名复制）
 wx extract <attachment_id> -o ~/Desktop/photo.jpg
-wx extract <attachment_id> -o /tmp/x.jpg --overwrite
+wx extract <attachment_id>
 ```
 
-`attachments` 输出每条带：`attachment_id` / `kind` / `type` / `local_id` / `timestamp` / `time`，群聊里还有 `sender` 以及稳定身份三件套 `sender_username` / `sender_contact_display` / `sender_group_nickname`（语义同 `history` / `search` / `new-messages`：`sender_username` 是 wxid，用于两个同名成员之间的稳定区分；解析不到 wxid 时这三字段不输出）。当前 `kind` 固定为 `image`；命令名保留成 `attachments` 是为了后续扩到其他附件类型时不 break CLI。
+`attachments` 输出每条带：`attachment_id` / `kind`（`image` / `video` / `file`）/ `type` / `local_id` / `timestamp` / `time`（文件和视频还会附带 `file_name` / `file_size` / `md5`），群聊里还有 `sender` 以及稳定身份三件套 `sender_username` / `sender_contact_display` / `sender_group_nickname`。
 
 `extract` 输出报告里带：`md5` / `dat_path` / `dat_size` / `output` / `output_size` / `format`（实际识别出的图片格式：jpg / png / gif / webp / hevc 等）/ `decoder`（实际选用的解码器：`legacy_xor` / `v1_aes` / `v2`）。
 
@@ -317,6 +317,20 @@ V2 image key 提取：
 - **macOS**：`kvcomm` cache（`key_<uin>_*.statistic` 文件名取 uin → `md5(str(uin) + wxid)[:16]`）+ brute-force fallback（`md5(str(uin))[:4] == wxid_suffix` 枚举 2^24）；xor_key = `uin & 0xff`，**不是硬编码 0x88**
 - **Windows**：扫 `Weixin.exe` 内存匹配 `[A-Za-z0-9]{32|16}` 候选，按 V2 template ciphertext-block 反验
 - **Linux**：上游空白，遇到 V2 .dat 会报 unsupported
+
+### 头像 & 表情包
+
+```bash
+wx avatars                                       # 列出本地已缓存的联系人头像（head_image.db）
+wx avatars --user "张三" -o ./avatars            # 导出指定联系人头像
+wx avatars -o ./avatars -n 500                   # 批量导出头像
+
+wx emoticons                                     # 列出已安装表情包、文案与自定义收藏表情（emoticon.db）
+wx emoticons -q "小豆泥"                         # 按包名、文案或 MD5 搜索表情
+wx emoticons --export ./emoticons-backup         # 导出 emoticons.json 并下载自定义表情与表情包封面
+```
+
+同时，聊天记录里的动画表情（`type=47`）会自动根据 `emoticon.db` 里的文案还原成 `[表情: 祝福泥]`，`wx sns-collect` 也会自动把 `head_image.db` 的联系人头像导出到 `avatars/` 并在离线 `index.html` 中展示。
 
 ### 联系人 & 群组
 

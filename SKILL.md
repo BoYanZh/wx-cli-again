@@ -268,15 +268,25 @@ wx biz-articles --since 2026-05-10 --json | jq '.[].url'
 
 每条返回的字段：`account` / `account_username`（`gh_*`）/ `title` / `url`（`mp.weixin.qq.com` 链接）/ `digest` / `cover_url` / `time` + `timestamp`（文章发布时间）/ `recv_time_str` + `recv_time`（微信接收推送的时间）。多图文推送会展开为多行。
 
-### 附件提取（图片）
+### 附件提取（图片 / 视频 / 文件）、头像与表情包
 
-聊天里的图片本体在 `xwechat_files/<wxid>/msg/attach/...` 下加密存储（`.dat`），需要按消息所在 `message_resource.db` 的 md5 + 平台相关 image key 才能解码。两步走：
+聊天图片存在 `msg/attach/.../*.dat`（需解密），视频与文件通过 `hardlink/hardlink.db` 索引到 `msg/video/` 与 `msg/file/`：
 
 ```bash
-# 1) 先列出图片附件，拿到不透明的 attachment_id
+# 1) 列出附件，拿到不透明的 attachment_id（--kind 支持 image / video / file / all）
 wx attachments "张三"
-wx attachments "AI群" --kind image -n 100
-wx attachments "AI群" --since 2026-04-01 --until 2026-04-15
+wx attachments "AI群" --kind all -n 100
+wx attachments "AI群" --kind file --kind video --since 2026-04-01
+
+# 2) 提取单个附件（图片自动解密，视频/文件自动复制并保留原文件名）
+wx extract <attachment_id>
+
+# 3) 联系人头像（head_image.db）与表情包（emoticon.db）
+wx avatars --user "张三" -o ./avatars
+wx emoticons -q "关键词"
+wx emoticons --export ./emoticons-backup
+```
+
 
 # 2) 用 attachment_id 解密（默认自动将微信私有 wxgf/HEVC 转码为通用图片）
 wx extract <attachment_id>                        # 写到当前目录，按 <md5>.<ext> 自动命名（wxgf 默认转成 .jpg）

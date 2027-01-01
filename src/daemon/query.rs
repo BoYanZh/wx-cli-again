@@ -75,6 +75,8 @@ pub struct Names {
     pub biz_msg_db_keys: Vec<String>,
     /// username -> contact.verify_flag（0=真人，非 0 通常为公众号/服务号/认证账号）
     pub verify_flags: HashMap<String, i64>,
+    /// 表情包 md5 (lowercase) -> 中文含义文案（来自 emoticon/emoticon.db）
+    pub emoticon_captions: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone)]
@@ -313,6 +315,9 @@ pub async fn load_names(db: &DbCache) -> Result<Names> {
         .map(|u| (format!("{:x}", md5::compute(u.as_bytes())), u.clone()))
         .collect();
 
+    // 顺带从 emoticon/emoticon.db 加载表情文案映射（最佳努力，缺库或无 key 不影响启动）
+    let emoticon_captions = load_emoticon_captions(db).await;
+
     Ok(Names {
         contact_search,
         friend_usernames,
@@ -323,7 +328,53 @@ pub async fn load_names(db: &DbCache) -> Result<Names> {
         msg_db_keys: Vec::new(),
         biz_msg_db_keys: Vec::new(),
         verify_flags,
+        emoticon_captions,
     })
+}
+
+async fn load_emoticon_captions(db: &DbCache) -> HashMap<String, String> {
+    let Ok(Some(path)) = db.get("emoticon/emoticon.db").await else {
+        return HashMap::new();
+    };
+    tokio::task::spawn_blocking(move || {
+        let mut out = HashMap::new();
+        let Ok(conn) = Connection::open(&path) else {
+            return out;
+        };
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT md5_, caption_ FROM kStoreEmoticonCaptionsTable WHERE caption_ != ''",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }) {
+                for row in rows.flatten() {
+                    let cap = row.1.trim();
+                    if !cap.is_empty() {
+                        out.entry(row.0.to_ascii_lowercase())
+                            .or_insert_with(|| cap.to_string());
+                    }
+                }
+            }
+        }
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT md5, caption FROM kNonStoreEmoticonTable WHERE caption != ''",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }) {
+                for row in rows.flatten() {
+                    let cap = row.1.trim();
+                    if !cap.is_empty() {
+                        out.entry(row.0.to_ascii_lowercase())
+                            .or_insert_with(|| cap.to_string());
+                    }
+                }
+            }
+        }
+        out
+    })
+    .await
+    .unwrap_or_default()
 }
 
 /// 查询最近会话列表
@@ -493,6 +544,7 @@ pub async fn q_history(
         let uname = username.clone();
         let is_group2 = is_group;
         let names_map = names.map.clone();
+        let emoticon_captions = names.emoticon_captions.clone();
         let group_nicknames2 = group_nicknames.clone();
         let since2 = eff_since;
         let until2 = eff_until;
@@ -516,6 +568,7 @@ pub async fn q_history(
                 is_group2,
                 &names_map,
                 &group_nicknames2,
+                Some(&emoticon_captions),
                 since2,
                 until2,
                 after2,
@@ -1186,6 +1239,7 @@ pub async fn q_search(
         let until2 = until;
         let limit2 = limit * 3;
         let names_map2 = names.map.clone();
+        let emoticon_captions2 = names.emoticon_captions.clone();
         let group_nicknames_by_chat2 = Arc::clone(&group_nicknames_by_chat);
         let db_path_for_log = db_path.clone();
 
@@ -1197,13 +1251,14 @@ pub async fn q_search(
                 let group_nicknames = group_nicknames_by_chat2
                     .get(uname)
                     .unwrap_or(&empty_group_nicknames);
-                match search_in_table(
+                match search_in_table_with_captions(
                     &conn,
                     tname,
                     &uname,
                     is_group,
                     &names_map2,
                     group_nicknames,
+                    Some(&emoticon_captions2),
                     &kw2,
                     since2,
                     until2,
@@ -1718,6 +1773,7 @@ fn query_messages(
         is_group,
         names_map,
         group_nicknames,
+        None,
         since,
         until,
         None,
@@ -1735,6 +1791,7 @@ fn query_messages_conn(
     is_group: bool,
     names_map: &HashMap<String, String>,
     group_nicknames: &HashMap<String, String>,
+    emoticon_captions: Option<&HashMap<String, String>>,
     since: Option<i64>,
     until: Option<i64>,
     // create_time < after_ts（向更旧翻页）
@@ -1813,7 +1870,13 @@ fn query_messages_conn(
             names_map,
             group_nicknames,
         );
-        let text = fmt_content(local_id, local_type, &content, is_group);
+        let text = fmt_content_with_captions(
+            local_id,
+            local_type,
+            &content,
+            is_group,
+            emoticon_captions,
+        );
         let url = appmsg_url_for_message(local_type, &content);
 
         let mut msg = json!({
@@ -1834,6 +1897,7 @@ fn query_messages_conn(
     Ok(result)
 }
 
+#[cfg(test)]
 fn search_in_table(
     conn: &Connection,
     table: &str,
@@ -1841,6 +1905,36 @@ fn search_in_table(
     is_group: bool,
     names_map: &HashMap<String, String>,
     group_nicknames: &HashMap<String, String>,
+    keyword: &str,
+    since: Option<i64>,
+    until: Option<i64>,
+    msg_type: Option<i64>,
+    limit: usize,
+) -> Result<Vec<Value>> {
+    search_in_table_with_captions(
+        conn,
+        table,
+        chat_username,
+        is_group,
+        names_map,
+        group_nicknames,
+        None,
+        keyword,
+        since,
+        until,
+        msg_type,
+        limit,
+    )
+}
+
+fn search_in_table_with_captions(
+    conn: &Connection,
+    table: &str,
+    chat_username: &str,
+    is_group: bool,
+    names_map: &HashMap<String, String>,
+    group_nicknames: &HashMap<String, String>,
+    emoticon_captions: Option<&HashMap<String, String>>,
     keyword: &str,
     since: Option<i64>,
     until: Option<i64>,
@@ -1921,7 +2015,13 @@ fn search_in_table(
             names_map,
             group_nicknames,
         );
-        let text = fmt_content(local_id, local_type, &content, is_group);
+        let text = fmt_content_with_captions(
+            local_id,
+            local_type,
+            &content,
+            is_group,
+            emoticon_captions,
+        );
         if search_decoded_content && !matches_search_text(&content, &text, keyword, &keyword_lower)
         {
             continue;
@@ -2579,13 +2679,28 @@ pub fn attach_type_fields(msg: &mut Value, local_type: i64, content: &str) {
     }
 }
 
-fn fmt_content(local_id: i64, local_type: i64, content: &str, is_group: bool) -> String {
+fn fmt_content_with_captions(
+    local_id: i64,
+    local_type: i64,
+    content: &str,
+    is_group: bool,
+    emoticon_captions: Option<&HashMap<String, String>>,
+) -> String {
     let base = (local_type as u64 & 0xFFFFFFFF) as i64;
     match base {
         3 => return format!("[图片] local_id={}", local_id),
         34 => return "[语音]".into(),
         43 => return "[视频]".into(),
-        47 => return "[表情]".into(),
+        47 => {
+            if let Some(captions) = emoticon_captions {
+                if let Some(md5) = extract_xml_attr(content, "emoji", "md5") {
+                    if let Some(cap) = captions.get(&md5.to_ascii_lowercase()) {
+                        return format!("[表情: {}]", cap);
+                    }
+                }
+            }
+            return "[表情]".into();
+        }
         50 => return "[通话]".into(),
         10000 => return parse_sysmsg(content).unwrap_or_else(|| "[系统消息]".into()),
         10002 => return parse_revoke(content).unwrap_or_else(|| "[撤回了一条消息]".into()),
@@ -3981,6 +4096,7 @@ pub async fn q_new_messages(
             let uname2 = uname.clone();
             let display2 = display.clone();
             let names_map = names.map.clone();
+            let emoticon_captions2 = names.emoticon_captions.clone();
             let group_nicknames2 = group_nicknames.clone();
             let tname_for_log = tname.clone();
             let rel_key_for_hit = shard.rel_key.clone();
@@ -4029,7 +4145,13 @@ pub async fn q_new_messages(
                         &names_map,
                         &group_nicknames2,
                     );
-                    let text = fmt_content(local_id, local_type, &content, is_group);
+                    let text = fmt_content_with_captions(
+                        local_id,
+                        local_type,
+                        &content,
+                        is_group,
+                        Some(&emoticon_captions2),
+                    );
                     let url = appmsg_url_for_message(local_type, &content);
                     let mut msg = json!({
                         "chat": display2,
@@ -5495,13 +5617,20 @@ pub async fn q_attachments(
         HashMap::new()
     };
 
-    let mut all_rows: Vec<(i64, i64, i64, i64, String, String, i64, i64)> = Vec::new();
+    struct AttachmentRow {
+        local_id: i64,
+        lo32: i64,
+        ts: i64,
+        sender: String,
+        sender_uname: String,
+        md5: Option<String>,
+        file_name: Option<String>,
+        file_size: Option<i64>,
+    }
+
+    let mut all_rows: Vec<AttachmentRow> = Vec::new();
     let mut shard_hits = 0usize;
-    // 元组：(local_id, local_type_lo32, create_time, real_sender_id, sender_label,
-    //        sender_username, ts_for_sort, db_idx)
-    // sender_username 是稳定 wxid，用来让 sender_contact_display / sender_group_nickname
-    // 落在 attachment row 上（消除"两个同名成员的图分不清谁发的"歧义）。
-    for (db_idx, shard) in shards.iter().enumerate() {
+    for shard in &shards {
         let rel = shard.rel_key.clone();
         let tname = shard.table.clone();
         let uname = username.clone();
@@ -5511,129 +5640,175 @@ pub async fn q_attachments(
         let lo32_types2 = lo32_types.clone();
         let since2 = since;
         let until2 = until;
-        // per-DB 软上限避免巨群全量加载
-        let per_db_cap = (offset + limit).max(limit) * 2;
-        let db_idx2 = db_idx as i64;
+        // 包含 type=49(file) 时过滤掉非文件 appmsg，多读一些再过滤避免漏项
+        let has_file_filter = lo32_types2.contains(&49);
+        let per_db_cap = (offset + limit).max(limit) * if has_file_filter { 6 } else { 2 };
 
         let Some((conn, _)) = db.open_query_conn(&rel).await? else {
             continue;
         };
 
-        let rows: Vec<(i64, i64, i64, i64, String, String, i64, i64)> =
-            tokio::task::spawn_blocking(move || {
-                let id2u = load_id2u(&conn);
+        let rows: Vec<AttachmentRow> = tokio::task::spawn_blocking(move || {
+            let id2u = load_id2u(&conn);
 
-                // local_type 在 DB 里可能带高位 flag，过滤要 mask 低 32 bit
-                let placeholders = lo32_types2
-                    .iter()
-                    .map(|_| "?")
-                    .collect::<Vec<_>>()
-                    .join(",");
-                let mut clauses: Vec<String> =
-                    vec![format!("(local_type & 4294967295) IN ({})", placeholders)];
-                let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = lo32_types2
-                    .iter()
-                    .map(|t| Box::new(*t) as Box<dyn rusqlite::types::ToSql>)
-                    .collect();
-                if let Some(s) = since2 {
-                    clauses.push("create_time >= ?".into());
-                    params.push(Box::new(s));
-                }
-                if let Some(u) = until2 {
-                    clauses.push("create_time <= ?".into());
-                    params.push(Box::new(u));
-                }
-                let where_clause = format!("WHERE {}", clauses.join(" AND "));
+            let placeholders = lo32_types2
+                .iter()
+                .map(|_| "?")
+                .collect::<Vec<_>>()
+                .join(",");
+            let mut clauses: Vec<String> =
+                vec![format!("(local_type & 4294967295) IN ({})", placeholders)];
+            let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = lo32_types2
+                .iter()
+                .map(|t| Box::new(*t) as Box<dyn rusqlite::types::ToSql>)
+                .collect();
+            if let Some(s) = since2 {
+                clauses.push("create_time >= ?".into());
+                params.push(Box::new(s));
+            }
+            if let Some(u) = until2 {
+                clauses.push("create_time <= ?".into());
+                params.push(Box::new(u));
+            }
+            let where_clause = format!("WHERE {}", clauses.join(" AND "));
 
-                let sql = format!(
-                    "SELECT local_id, local_type, create_time, real_sender_id,
-                            message_content, WCDB_CT_message_content
-                     FROM [{}] {} ORDER BY create_time DESC LIMIT ?",
-                    tname, where_clause
-                );
-                params.push(Box::new(per_db_cap as i64));
+            let sql = format!(
+                "SELECT local_id, local_type, create_time, real_sender_id,
+                        message_content, WCDB_CT_message_content
+                 FROM [{}] {} ORDER BY create_time DESC LIMIT ?",
+                tname, where_clause
+            );
+            params.push(Box::new(per_db_cap as i64));
 
-                let params_ref: Vec<&dyn rusqlite::types::ToSql> =
-                    params.iter().map(|p| p.as_ref()).collect();
-                let mut stmt = conn.prepare(&sql)?;
-                let rows: Vec<(i64, i64, i64, i64, String, String, i64, i64)> = stmt
-                    .query_map(params_ref.as_slice(), |row| {
-                        let local_id: i64 = row.get(0)?;
-                        let raw_type: i64 = row.get(1)?;
-                        let lo32 = (raw_type as u64 & 0xFFFFFFFF) as i64;
-                        let ts: i64 = row.get(2)?;
-                        let real_sender_id: i64 = row.get(3)?;
-                        let content_bytes = get_content_bytes(row, 4);
-                        let ct: i64 = row.get::<_, i64>(5).unwrap_or(0);
-                        let content = decompress_message(&content_bytes, ct);
-                        let (sender, sender_uname) = if is_group2 {
-                            (
-                                sender_label(
-                                    real_sender_id,
-                                    &content,
-                                    true,
-                                    &uname,
-                                    &id2u,
-                                    &names_map,
-                                    &group_nicknames2,
-                                ),
-                                sender_username(
-                                    real_sender_id,
-                                    &content,
-                                    true,
-                                    &uname,
-                                    &id2u,
-                                ),
-                            )
-                        } else {
-                            (String::new(), String::new())
-                        };
-                        Ok((local_id, lo32, ts, real_sender_id, sender, sender_uname, ts, db_idx2))
-                    })?
-                    .filter_map(|r| r.ok())
-                    .collect();
-                Ok::<_, anyhow::Error>(rows)
-            })
-            .await??;
+            let params_ref: Vec<&dyn rusqlite::types::ToSql> =
+                params.iter().map(|p| p.as_ref()).collect();
+            let mut stmt = conn.prepare(&sql)?;
+            let rows: Vec<AttachmentRow> = stmt
+                .query_map(params_ref.as_slice(), |row| {
+                    let local_id: i64 = row.get(0)?;
+                    let raw_type: i64 = row.get(1)?;
+                    let lo32 = (raw_type as u64 & 0xFFFFFFFF) as i64;
+                    let ts: i64 = row.get(2)?;
+                    let real_sender_id: i64 = row.get(3)?;
+                    let content_bytes = get_content_bytes(row, 4);
+                    let ct: i64 = row.get::<_, i64>(5).unwrap_or(0);
+                    let content = decompress_message(&content_bytes, ct);
+                    Ok((local_id, lo32, ts, real_sender_id, content))
+                })?
+                .filter_map(|r| r.ok())
+                .filter_map(|(local_id, lo32, ts, real_sender_id, content)| {
+                    // type=49 为 appmsg 混合类型，附件列表仅保留文件（subtype=6）
+                    if lo32 == 49 && appmsg_type_code(&content) != Some(6) {
+                        return None;
+                    }
+                    let (md5, file_name, file_size) = match lo32 {
+                        43 => {
+                            let md5 = extract_xml_attr(&content, "videomsg", "md5")
+                                .or_else(|| extract_xml_attr(&content, "videomsg", "rawmd5"))
+                                .filter(|s| !s.is_empty());
+                            let sz = extract_xml_attr(&content, "videomsg", "length")
+                                .and_then(|s| s.parse::<i64>().ok());
+                            (md5, None, sz)
+                        }
+                        49 => {
+                            let fname = extract_xml_text(&content, "title")
+                                .map(|s| unescape_html(&s))
+                                .filter(|s| !s.is_empty());
+                            let md5 = extract_xml_text(&content, "md5")
+                                .filter(|s| !s.is_empty());
+                            let sz = extract_xml_text(&content, "totallen")
+                                .and_then(|s| s.parse::<i64>().ok());
+                            (md5, fname, sz)
+                        }
+                        _ => (None, None, None),
+                    };
+                    let (sender, sender_uname) = if is_group2 {
+                        (
+                            sender_label(
+                                real_sender_id,
+                                &content,
+                                true,
+                                &uname,
+                                &id2u,
+                                &names_map,
+                                &group_nicknames2,
+                            ),
+                            sender_username(real_sender_id, &content, true, &uname, &id2u),
+                        )
+                    } else {
+                        (String::new(), String::new())
+                    };
+                    Some(AttachmentRow {
+                        local_id,
+                        lo32,
+                        ts,
+                        sender,
+                        sender_uname,
+                        md5,
+                        file_name,
+                        file_size,
+                    })
+                })
+                .collect();
+            Ok::<_, anyhow::Error>(rows)
+        })
+        .await??;
         if !rows.is_empty() {
             shard_hits += 1;
         }
         all_rows.extend(rows);
     }
 
-    // 全局按 ts DESC 排序后分页（ts_for_sort 在 tuple index 6）
-    all_rows.sort_by_key(|r| std::cmp::Reverse(r.6));
+    // 全局按 ts DESC 排序后分页
+    all_rows.sort_by_key(|r| std::cmp::Reverse(r.ts));
     let paged: Vec<_> = all_rows.into_iter().skip(offset).take(limit).collect();
 
     // 翻成 JSON
     let mut results: Vec<Value> = Vec::with_capacity(paged.len());
-    for (local_id, lo32, ts, _real_sender_id, sender, sender_uname, _ts2, _db_idx) in paged {
+    for item in paged {
         let kind = type_to_kind
-            .get(&lo32)
+            .get(&item.lo32)
             .copied()
-            .unwrap_or(AttachmentKind::Image); // 理论不会 fallthrough
+            .unwrap_or(AttachmentKind::Image);
         let id = AttachmentId {
             v: 1,
             chat: username.clone(),
-            local_id,
-            create_time: ts,
+            local_id: item.local_id,
+            create_time: item.ts,
             kind,
             db: None,
+            md5: item.md5.clone(),
+            file_name: item.file_name.clone(),
         };
         let id_str = id.encode()?;
 
         let mut row = json!({
             "attachment_id": id_str,
             "kind": kind.as_str(),
-            "type": fmt_type(lo32),
-            "local_id": local_id,
-            "timestamp": ts,
-            "time": fmt_time(ts, "%Y-%m-%d %H:%M"),
+            "type": if kind == AttachmentKind::File { "文件".to_string() } else { fmt_type(item.lo32) },
+            "local_id": item.local_id,
+            "timestamp": item.ts,
+            "time": fmt_time(item.ts, "%Y-%m-%d %H:%M"),
         });
-        if is_group && !sender.is_empty() {
-            row["sender"] = Value::String(sender);
+        if let Some(ref fname) = item.file_name {
+            row["file_name"] = Value::String(fname.clone());
         }
-        add_sender_identity(&mut row, is_group, &sender_uname, &names.map, &group_nicknames);
+        if let Some(sz) = item.file_size {
+            row["file_size"] = json!(sz);
+        }
+        if let Some(ref md5) = item.md5 {
+            row["md5"] = Value::String(md5.clone());
+        }
+        if is_group && !item.sender.is_empty() {
+            row["sender"] = Value::String(item.sender);
+        }
+        add_sender_identity(
+            &mut row,
+            is_group,
+            &item.sender_uname,
+            &names.map,
+            &group_nicknames,
+        );
         results.push(row);
     }
     let unknown_shards = current_unknown_shards(db, names);
@@ -5696,18 +5871,45 @@ pub async fn q_extract(
         }
     }
 
-    // 1) 拿 message_resource.db
-    let resource_path = db
-        .get("message/message_resource.db")
-        .await?
-        .context("无法解密 message_resource.db（请确认 all_keys.json 包含该 DB 的密钥）")?;
-
-    // 2) 推 wxchat_base = db_dir.parent()，再拼 attach_root
+    // 推 wxchat_base = db_dir.parent()
     let wxchat_base = db
         .db_dir()
         .parent()
         .ok_or_else(|| anyhow::anyhow!("db_dir 没有 parent，无法推断 xwechat_files 根目录"))?
         .to_path_buf();
+
+    // Video / File 走 hardlink.db（明文原文件在 msg/video 或 msg/file 下）
+    if matches!(
+        id.kind,
+        crate::attachment::AttachmentKind::Video | crate::attachment::AttachmentKind::File
+    ) {
+        let hardlink_path = db
+            .get("hardlink/hardlink.db")
+            .await?
+            .context("无法解密 hardlink/hardlink.db（请确认 all_keys.json 包含该 DB 的密钥）")?;
+        let explicit_output2 = explicit_output.clone();
+        let output_dir2 = output_dir.map(std::path::PathBuf::from);
+        let report = tokio::task::spawn_blocking(move || {
+            extract_via_hardlink(
+                &id,
+                &hardlink_path,
+                &wxchat_base,
+                explicit_output2,
+                output_dir2,
+                overwrite,
+            )
+        })
+        .await??;
+        return Ok(report);
+    }
+
+    // 1) 拿 message_resource.db（图片路径）
+    let resource_path = db
+        .get("message/message_resource.db")
+        .await?
+        .context("无法解密 message_resource.db（请确认 all_keys.json 包含该 DB 的密钥）")?;
+
+    // 2) 拼 attach_root
     let attach_root = resolver::attach_root_for(&wxchat_base);
 
     // 3) blocking pool 跑 resolver + 读盘 + 解码
@@ -5836,8 +6038,170 @@ pub async fn q_extract(
     Ok(report)
 }
 
+/// 通过 `hardlink/hardlink.db` 定位聊天中的明文视频或文件，并复制到输出路径。
+fn extract_via_hardlink(
+    id: &crate::attachment::AttachmentId,
+    hardlink_path: &std::path::Path,
+    wxchat_base: &std::path::Path,
+    explicit_output: Option<std::path::PathBuf>,
+    output_dir: Option<std::path::PathBuf>,
+    overwrite: bool,
+) -> Result<Value> {
+    use crate::attachment::AttachmentKind;
+
+    let (table, sub_dir) = match id.kind {
+        AttachmentKind::Video => ("video_hardlink_info_v4", "video"),
+        AttachmentKind::File => ("file_hardlink_info_v4", "file"),
+        other => anyhow::bail!("hardlink 不支持附件类型 {:?}", other),
+    };
+
+    let conn = Connection::open(hardlink_path)
+        .with_context(|| format!("打开 hardlink.db 失败: {}", hardlink_path.display()))?;
+    let mut dir2id: HashMap<i64, String> = HashMap::new();
+    {
+        let mut stmt = conn.prepare("SELECT rowid, username FROM dir2id")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows.flatten() {
+            dir2id.insert(row.0, row.1);
+        }
+    }
+
+    let sql = format!(
+        "SELECT md5, file_name, file_size, modify_time, dir1, dir2 FROM [{table}]"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let candidates: Vec<(String, String, i64, i64, i64, i64)> = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0).unwrap_or_default(),
+                r.get::<_, String>(1).unwrap_or_default(),
+                r.get::<_, i64>(2).unwrap_or(0),
+                r.get::<_, i64>(3).unwrap_or(0),
+                r.get::<_, i64>(4).unwrap_or(0),
+                r.get::<_, i64>(5).unwrap_or(0),
+            ))
+        })?
+        .filter_map(|r| r.ok())
+        .collect();
+
+    let resolve_disk_path = |file_name: &str, d1: i64, d2: i64| -> Option<std::path::PathBuf> {
+        let base = wxchat_base.join("msg").join(sub_dir);
+        let s1 = dir2id.get(&d1).map(String::as_str).unwrap_or("");
+        let s2 = dir2id.get(&d2).map(String::as_str).unwrap_or("");
+        let mut tries = Vec::new();
+        if !s1.is_empty() && !s2.is_empty() {
+            tries.push(base.join(s1).join(s2).join(file_name));
+        }
+        if !s1.is_empty() {
+            tries.push(base.join(s1).join(file_name));
+        }
+        tries.push(base.join(file_name));
+        tries.into_iter().find(|p| p.is_file())
+    };
+
+    let want_md5 = id.md5.as_deref().map(str::to_ascii_lowercase);
+    let want_name = id.file_name.as_deref();
+
+    // 匹配优先级：1) md5 精确命中（视频优先 .mp4 而非 .jpg 封面）；2) 文件名命中 + modify_time 最接近 create_time
+    let mut matched: Vec<(u8, i64, String, String, std::path::PathBuf)> = Vec::new();
+    for (md5, fname, _fsize, mtime, d1, d2) in &candidates {
+        let md5_low = md5.to_ascii_lowercase();
+        let md5_hit = want_md5
+            .as_deref()
+            .map(|w| !w.is_empty() && (md5_low == w || fname.to_ascii_lowercase().starts_with(w)))
+            .unwrap_or(false);
+        let name_hit = want_name
+            .map(|w| !w.is_empty() && fname == w)
+            .unwrap_or(false);
+        if !md5_hit && !name_hit {
+            continue;
+        }
+        let Some(disk_path) = resolve_disk_path(fname, *d1, *d2) else {
+            continue;
+        };
+        let is_video_mp4 = id.kind == AttachmentKind::Video
+            && fname.to_ascii_lowercase().ends_with(".mp4");
+        let rank: u8 = match (md5_hit, is_video_mp4) {
+            (true, true) => 0,
+            (true, false) if id.kind == AttachmentKind::File => 0,
+            (true, false) => 1,
+            (false, true) => 2,
+            (false, false) => 3,
+        };
+        let delta = (mtime - id.create_time).abs();
+        matched.push((rank, delta, md5_low, fname.clone(), disk_path));
+    }
+
+    // 兜底：若视频在 hardlink.db 没命中但按 YYYY-MM/<md5>.mp4 在磁盘上存在
+    if matched.is_empty() && id.kind == AttachmentKind::Video {
+        if let Some(ref wmd5) = want_md5 {
+            let month = fmt_time(id.create_time, "%Y-%m");
+            for suffix in [".mp4", "_raw.mp4"] {
+                let fname = format!("{wmd5}{suffix}");
+                let p = wxchat_base.join("msg").join("video").join(&month).join(&fname);
+                if p.is_file() {
+                    matched.push((0, 0, wmd5.clone(), fname, p));
+                    break;
+                }
+            }
+        }
+    }
+
+    matched.sort_by_key(|(rank, delta, _, _, _)| (*rank, *delta));
+    let Some((_, _, resolved_md5, resolved_fname, src_path)) = matched.into_iter().next() else {
+        anyhow::bail!(
+            "本地未找到该{}文件（可能尚未在微信客户端点击下载，md5={:?}, file_name={:?}）",
+            id.kind.as_str(),
+            id.md5,
+            id.file_name
+        );
+    };
+
+    let output_path = match explicit_output {
+        Some(p) => p,
+        None => {
+            let base_dir = output_dir.unwrap_or_else(|| std::path::PathBuf::from("."));
+            std::fs::create_dir_all(&base_dir)
+                .with_context(|| format!("创建输出目录失败：{}", base_dir.display()))?;
+            let safe_name = std::path::Path::new(&resolved_fname)
+                .file_name()
+                .map(|s| s.to_os_string())
+                .unwrap_or_else(|| std::ffi::OsString::from(&resolved_fname));
+            let path = base_dir.join(safe_name);
+            if path.exists() && !overwrite {
+                anyhow::bail!("目标已存在：{}（加 --overwrite 覆盖）", path.display());
+            }
+            path
+        }
+    };
+
+    let copied_bytes = std::fs::copy(&src_path, &output_path).with_context(|| {
+        format!(
+            "复制文件失败：{} -> {}",
+            src_path.display(),
+            output_path.display()
+        )
+    })?;
+    let format = output_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "bin".into());
+
+    Ok(json!({
+        "kind": id.kind.as_str(),
+        "md5": resolved_md5,
+        "file_name": resolved_fname,
+        "source_path": src_path.display().to_string(),
+        "output": output_path.display().to_string(),
+        "output_size": copied_bytes,
+        "format": format,
+        "decoder": "hardlink_copy",
+    }))
+}
+
 /// 解析 `kinds` 参数到 `(AttachmentKind, lo32_local_type)` 列表。
-/// 当前只支持 image；命令名保留成 `attachments` 是为了后续扩到其他附件类型时不 break CLI。
+/// 支持 image / video / file / all；省略时默认 image 保持向后兼容。
 fn parse_attachment_kinds(
     kinds: Option<&[String]>,
 ) -> Result<Vec<(crate::attachment::AttachmentKind, i64)>> {
@@ -5849,20 +6213,363 @@ fn parse_attachment_kinds(
     let mut out: Vec<(AttachmentKind, i64)> = Vec::with_capacity(raw.len());
     let mut seen = HashSet::<&'static str>::new();
     for k in raw {
-        let (kind, t): (AttachmentKind, i64) = match k.to_ascii_lowercase().as_str() {
-            "image" | "img" => (AttachmentKind::Image, 3),
-            "voice" | "audio" | "video" | "file" => {
-                anyhow::bail!(
-                    "当前只支持 image 提取；video/file/voice 的资源路径与 decoder 还没接通"
-                )
+        match k.to_ascii_lowercase().as_str() {
+            "image" | "img" => {
+                if seen.insert("image") {
+                    out.push((AttachmentKind::Image, 3));
+                }
             }
-            other => anyhow::bail!("未知附件类型：{}（当前仅支持 image）", other),
-        };
-        if seen.insert(kind.as_str()) {
-            out.push((kind, t));
+            "video" | "vid" => {
+                if seen.insert("video") {
+                    out.push((AttachmentKind::Video, 43));
+                }
+            }
+            "file" => {
+                if seen.insert("file") {
+                    out.push((AttachmentKind::File, 49));
+                }
+            }
+            "all" => {
+                for (kind, t) in [
+                    (AttachmentKind::Image, 3),
+                    (AttachmentKind::Video, 43),
+                    (AttachmentKind::File, 49),
+                ] {
+                    if seen.insert(kind.as_str()) {
+                        out.push((kind, t));
+                    }
+                }
+            }
+            "voice" | "audio" => {
+                anyhow::bail!("语音消息请使用 `wx media` 相关命令提取")
+            }
+            other => anyhow::bail!("未知附件类型：{}（支持 image / video / file / all）", other),
         }
     }
     Ok(out)
+}
+
+fn detect_avatar_ext(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "jpg"
+    } else if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        "png"
+    } else if bytes.starts_with(b"GIF8") {
+        "gif"
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        "webp"
+    } else {
+        "jpg"
+    }
+}
+
+/// 查询或批量导出联系人头像（来自 `head_image/head_image.db`）。
+pub async fn q_avatars(
+    db: &DbCache,
+    names: &Names,
+    users: Option<Vec<String>>,
+    output_dir: Option<&str>,
+    limit: usize,
+) -> Result<Value> {
+    let path = db
+        .get("head_image/head_image.db")
+        .await?
+        .context("无法解密 head_image/head_image.db（请确认 all_keys.json 包含该 DB 的密钥）")?;
+
+    // 将用户参数解析成目标 username 集合；允许传入原始 username（如 sns-collect 批量导出）
+    let target_filter: Option<HashSet<String>> = if let Some(list) = users {
+        let mut set = HashSet::with_capacity(list.len());
+        for raw in list {
+            if names.map.contains_key(&raw)
+                || raw.starts_with("wxid_")
+                || raw.contains("@chatroom")
+                || raw.contains("@stranger")
+                || raw.contains("@openim")
+            {
+                set.insert(raw);
+            } else if let Some(u) = resolve_username(&raw, names)? {
+                set.insert(u);
+            } else {
+                set.insert(raw);
+            }
+        }
+        Some(set)
+    } else {
+        None
+    };
+
+    let out_dir_opt = output_dir.map(std::path::PathBuf::from);
+    let names_map = names.map.clone();
+    let names_for_display = names.clone();
+
+    tokio::task::spawn_blocking(move || -> Result<Value> {
+        let conn = Connection::open(&path).context("打开 head_image.db 失败")?;
+        let mut stmt = conn.prepare(
+            "SELECT username, md5, image_buffer, update_time FROM head_image ORDER BY update_time DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0).unwrap_or_default(),
+                r.get::<_, String>(1).unwrap_or_default(),
+                r.get::<_, Vec<u8>>(2).unwrap_or_default(),
+                r.get::<_, i64>(3).unwrap_or(0),
+            ))
+        })?;
+
+        if let Some(out_dir) = out_dir_opt {
+            std::fs::create_dir_all(&out_dir)
+                .with_context(|| format!("创建头像输出目录失败: {}", out_dir.display()))?;
+            let mut exported = 0usize;
+            let mut skipped = 0usize;
+            let mut mapping = serde_json::Map::new();
+
+            for row in rows.flatten() {
+                let (uname, _md5, buf, _ts) = row;
+                if buf.is_empty() {
+                    continue;
+                }
+                if let Some(ref filter) = target_filter {
+                    if !filter.contains(&uname) {
+                        continue;
+                    }
+                } else if mapping.len() >= limit {
+                    break;
+                }
+                let ext = detect_avatar_ext(&buf);
+                let hash = format!("{:x}", md5::compute(uname.as_bytes()));
+                let fname = format!("{hash}.{ext}");
+                let dest = out_dir.join(&fname);
+                let already_same = std::fs::metadata(&dest)
+                    .map(|m| m.is_file() && m.len() == buf.len() as u64)
+                    .unwrap_or(false);
+                if already_same {
+                    skipped += 1;
+                } else {
+                    std::fs::write(&dest, &buf)?;
+                    exported += 1;
+                }
+                mapping.insert(uname, Value::String(fname));
+            }
+            let total_matched = mapping.len();
+            return Ok(json!({
+                "output_dir": out_dir.to_string_lossy(),
+                "exported": exported,
+                "skipped": skipped,
+                "total_matched": total_matched,
+                "avatars": Value::Object(mapping),
+            }));
+        }
+
+        let mut items = Vec::new();
+        for row in rows.flatten() {
+            let (uname, md5, buf, ts) = row;
+            if buf.is_empty() {
+                continue;
+            }
+            if let Some(ref filter) = target_filter {
+                if !filter.contains(&uname) {
+                    continue;
+                }
+            }
+            let display = names_map
+                .get(&uname)
+                .cloned()
+                .unwrap_or_else(|| names_for_display.display(&uname));
+            items.push(json!({
+                "username": uname,
+                "display": display,
+                "md5": md5,
+                "size": buf.len(),
+                "format": detect_avatar_ext(&buf),
+                "update_time": ts,
+                "time": fmt_time(ts, "%Y-%m-%d %H:%M"),
+            }));
+            if items.len() >= limit {
+                break;
+            }
+        }
+        let total = items.len();
+        Ok(json!({ "avatars": items, "total": total }))
+    })
+    .await?
+}
+
+/// 查询已安装表情包与自定义收藏表情（来自 `emoticon/emoticon.db`）。
+pub async fn q_emoticons(
+    db: &DbCache,
+    query: Option<&str>,
+    limit: usize,
+) -> Result<Value> {
+    let path = db
+        .get("emoticon/emoticon.db")
+        .await?
+        .context("无法解密 emoticon/emoticon.db（请确认 all_keys.json 包含该 DB 的密钥）")?;
+    let needle = query.map(|q| q.trim().to_lowercase()).filter(|s| !s.is_empty());
+
+    tokio::task::spawn_blocking(move || -> Result<Value> {
+        let conn = Connection::open(&path).context("打开 emoticon.db 失败")?;
+
+        // 1) 商店表情包及文案
+        let mut captions_by_pkg: HashMap<String, Vec<Value>> = HashMap::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT package_id_, md5_, caption_ FROM kStoreEmoticonCaptionsTable",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0).unwrap_or_default(),
+                    r.get::<_, String>(1).unwrap_or_default(),
+                    r.get::<_, String>(2).unwrap_or_default(),
+                ))
+            }) {
+                for (pkg_id, md5, cap) in rows.flatten() {
+                    captions_by_pkg.entry(pkg_id).or_default().push(json!({
+                        "md5": md5,
+                        "caption": cap,
+                    }));
+                }
+            }
+        }
+
+        let mut packages: Vec<Value> = Vec::new();
+        let mut total_stickers = 0usize;
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT package_id_, package_name_, author_, store_icon_url_, panel_url_
+             FROM kStoreEmoticonPackageTable ORDER BY sort_order_ ASC",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0).unwrap_or_default(),
+                    r.get::<_, String>(1).unwrap_or_default(),
+                    r.get::<_, String>(2).unwrap_or_default(),
+                    r.get::<_, String>(3).unwrap_or_default(),
+                    r.get::<_, String>(4).unwrap_or_default(),
+                ))
+            }) {
+                for (pkg_id, pkg_name, author, icon_url, panel_url) in rows.flatten() {
+                    let stickers = captions_by_pkg.remove(&pkg_id).unwrap_or_default();
+                    if let Some(ref q) = needle {
+                        let pkg_hit = pkg_name.to_lowercase().contains(q)
+                            || author.to_lowercase().contains(q)
+                            || pkg_id.to_lowercase().contains(q);
+                        let matched_stickers: Vec<Value> = if pkg_hit {
+                            stickers
+                        } else {
+                            stickers
+                                .into_iter()
+                                .filter(|s| {
+                                    s["caption"]
+                                        .as_str()
+                                        .unwrap_or("")
+                                        .to_lowercase()
+                                        .contains(q)
+                                        || s["md5"]
+                                            .as_str()
+                                            .unwrap_or("")
+                                            .to_lowercase()
+                                            .contains(q)
+                                })
+                                .collect()
+                        };
+                        if !pkg_hit && matched_stickers.is_empty() {
+                            continue;
+                        }
+                        total_stickers += matched_stickers.len();
+                        let mut obj = serde_json::Map::new();
+                        obj.insert("package_id".into(), json!(pkg_id));
+                        obj.insert("name".into(), json!(pkg_name));
+                        if !author.is_empty() {
+                            obj.insert("author".into(), json!(author));
+                        }
+                        if !icon_url.is_empty() {
+                            obj.insert("icon_url".into(), json!(icon_url));
+                        }
+                        if !panel_url.is_empty() {
+                            obj.insert("panel_url".into(), json!(panel_url));
+                        }
+                        obj.insert("sticker_count".into(), json!(matched_stickers.len()));
+                        obj.insert("stickers".into(), Value::Array(matched_stickers));
+                        packages.push(Value::Object(obj));
+                    } else {
+                        total_stickers += stickers.len();
+                        let mut obj = serde_json::Map::new();
+                        obj.insert("package_id".into(), json!(pkg_id));
+                        obj.insert("name".into(), json!(pkg_name));
+                        if !author.is_empty() {
+                            obj.insert("author".into(), json!(author));
+                        }
+                        if !icon_url.is_empty() {
+                            obj.insert("icon_url".into(), json!(icon_url));
+                        }
+                        if !panel_url.is_empty() {
+                            obj.insert("panel_url".into(), json!(panel_url));
+                        }
+                        obj.insert("sticker_count".into(), json!(stickers.len()));
+                        obj.insert("stickers".into(), Value::Array(stickers));
+                        packages.push(Value::Object(obj));
+                    }
+                    if packages.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 2) 自定义/收藏非商店表情
+        let mut non_store: Vec<Value> = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT md5, caption, cdn_url, thumb_url, extern_url, product_id
+             FROM kNonStoreEmoticonTable",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0).unwrap_or_default(),
+                    r.get::<_, String>(1).unwrap_or_default(),
+                    r.get::<_, String>(2).unwrap_or_default(),
+                    r.get::<_, String>(3).unwrap_or_default(),
+                    r.get::<_, String>(4).unwrap_or_default(),
+                    r.get::<_, String>(5).unwrap_or_default(),
+                ))
+            }) {
+                for (md5, caption, cdn_url, thumb_url, extern_url, product_id) in rows.flatten() {
+                    if let Some(ref q) = needle {
+                        if !caption.to_lowercase().contains(q) && !md5.to_lowercase().contains(q) {
+                            continue;
+                        }
+                    }
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("md5".into(), json!(md5));
+                    if !caption.is_empty() {
+                        obj.insert("caption".into(), json!(caption));
+                    }
+                    if !cdn_url.is_empty() {
+                        obj.insert("cdn_url".into(), json!(cdn_url));
+                    }
+                    if !thumb_url.is_empty() {
+                        obj.insert("thumb_url".into(), json!(thumb_url));
+                    }
+                    if !extern_url.is_empty() {
+                        obj.insert("extern_url".into(), json!(extern_url));
+                    }
+                    if !product_id.is_empty() {
+                        obj.insert("product_id".into(), json!(product_id));
+                    }
+                    non_store.push(Value::Object(obj));
+                    if non_store.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        }
+
+        Ok(json!({
+            "total_packages": packages.len(),
+            "total_stickers": total_stickers,
+            "total_non_store": non_store.len(),
+            "packages": packages,
+            "non_store": non_store,
+        }))
+    })
+    .await?
 }
 
 #[cfg(test)]
@@ -6604,5 +7311,114 @@ mod sns_tests {
         let mu = pl.music.as_ref().unwrap();
         assert_eq!(mu["singer"], "Lana Del Rey");
         assert_eq!(mu["album"], "Born To Die");
+    }
+
+    #[test]
+    fn fmt_content_enriches_sticker_caption_from_emoticon_map() {
+        let mut captions = HashMap::new();
+        captions.insert(
+            "750254495c59e629938b06cfe58cd528".to_string(),
+            "祝福泥".to_string(),
+        );
+        let xml = r#"<msg><emoji fromusername="a" md5="750254495C59E629938B06CFE58CD528" /></msg>"#;
+        assert_eq!(
+            fmt_content_with_captions(1, 47, xml, false, Some(&captions)),
+            "[表情: 祝福泥]"
+        );
+        assert_eq!(
+            fmt_content_with_captions(1, 47, "<msg><emoji md5=\"unknown\" /></msg>", false, Some(&captions)),
+            "[表情]"
+        );
+    }
+
+    #[test]
+    fn parse_attachment_kinds_supports_image_video_file_and_all() {
+        use crate::attachment::AttachmentKind;
+        let all = parse_attachment_kinds(Some(&["all".into()])).unwrap();
+        assert_eq!(
+            all,
+            vec![
+                (AttachmentKind::Image, 3),
+                (AttachmentKind::Video, 43),
+                (AttachmentKind::File, 49),
+            ]
+        );
+        let vf = parse_attachment_kinds(Some(&["video".into(), "file".into()])).unwrap();
+        assert_eq!(vf, vec![(AttachmentKind::Video, 43), (AttachmentKind::File, 49)]);
+    }
+
+    #[test]
+    fn extract_via_hardlink_copies_file_and_prefers_mp4_for_video() {
+        use crate::attachment::{AttachmentId, AttachmentKind};
+        let root = std::env::temp_dir().join(format!(
+            "wx_hardlink_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let msg_file = root.join("msg").join("file").join("2025-11");
+        let msg_vid = root.join("msg").join("video").join("2025-11");
+        let out_dir = root.join("out");
+        std::fs::create_dir_all(&msg_file).unwrap();
+        std::fs::create_dir_all(&msg_vid).unwrap();
+
+        std::fs::write(msg_file.join("report.pdf"), b"%PDF-1.7 test").unwrap();
+        std::fs::write(msg_vid.join("clip.jpg"), b"thumb").unwrap();
+        std::fs::write(msg_vid.join("clip.mp4"), b"\x00\x00\x00\x1cftypisom").unwrap();
+
+        let hl_db = root.join("hardlink.db");
+        {
+            let conn = Connection::open(&hl_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE dir2id (username TEXT);
+                 INSERT INTO dir2id (rowid, username) VALUES (9, '2025-11');
+                 CREATE TABLE file_hardlink_info_v4 (
+                     md5_hash INT, md5 TEXT, type INT, file_name TEXT,
+                     file_size INT, modify_time INT, dir1 INT, dir2 INT, _rowid_ INT, extra_buffer BLOB
+                 );
+                 INSERT INTO file_hardlink_info_v4 VALUES (1, 'aaa111', 1, 'report.pdf', 13, 1762847358, 9, 0, 1, x'');
+                 CREATE TABLE video_hardlink_info_v4 (
+                     md5_hash INT, md5 TEXT, type INT, file_name TEXT,
+                     file_size INT, modify_time INT, dir1 INT, dir2 INT, _rowid_ INT, extra_buffer BLOB
+                 );
+                 INSERT INTO video_hardlink_info_v4 VALUES (2, 'bbb222', 3, 'clip.jpg', 5, 1762847360, 9, 0, 1, x'');
+                 INSERT INTO video_hardlink_info_v4 VALUES (3, 'bbb222', 3, 'clip.mp4', 12, 1762847360, 9, 0, 2, x'');",
+            )
+            .unwrap();
+        }
+
+        let fid = AttachmentId {
+            v: 1,
+            chat: "wxid_a".into(),
+            local_id: 10,
+            create_time: 1762847358,
+            kind: AttachmentKind::File,
+            db: None,
+            md5: Some("aaa111".into()),
+            file_name: Some("report.pdf".into()),
+        };
+        let frep = extract_via_hardlink(&fid, &hl_db, &root, None, Some(out_dir.clone()), false).unwrap();
+        assert_eq!(frep["file_name"], "report.pdf");
+        assert_eq!(frep["decoder"], "hardlink_copy");
+        assert_eq!(std::fs::read(out_dir.join("report.pdf")).unwrap(), b"%PDF-1.7 test");
+
+        let vid = AttachmentId {
+            v: 1,
+            chat: "wxid_a".into(),
+            local_id: 11,
+            create_time: 1762847360,
+            kind: AttachmentKind::Video,
+            db: None,
+            md5: Some("bbb222".into()),
+            file_name: None,
+        };
+        let vrep = extract_via_hardlink(&vid, &hl_db, &root, None, Some(out_dir.clone()), false).unwrap();
+        assert_eq!(vrep["file_name"], "clip.mp4");
+        assert_eq!(vrep["format"], "mp4");
+        assert_eq!(std::fs::read(out_dir.join("clip.mp4")).unwrap(), b"\x00\x00\x00\x1cftypisom");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

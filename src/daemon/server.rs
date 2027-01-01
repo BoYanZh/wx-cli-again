@@ -446,6 +446,20 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
             Ok(v) => Response::ok(v),
             Err(e) => Response::err(e.to_string()),
         },
+        Avatars {
+            users,
+            output_dir,
+            limit,
+        } => match query::q_avatars(db, &names_arc, users, output_dir.as_deref(), limit).await {
+            Ok(v) => Response::ok(v),
+            Err(e) => Response::err(e.to_string()),
+        },
+        Emoticons { query, limit } => {
+            match query::q_emoticons(db, query.as_deref(), limit).await {
+                Ok(v) => Response::ok(v),
+                Err(e) => Response::err(e.to_string()),
+            }
+        }
     }
 }
 

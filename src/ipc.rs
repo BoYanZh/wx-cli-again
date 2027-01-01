@@ -219,6 +219,22 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "is_false")]
         debug_source: bool,
     },
+    /// 联系人头像查询与批量导出（来自 head_image/head_image.db）
+    Avatars {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        users: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_dir: Option<String>,
+        #[serde(default = "default_limit_50")]
+        limit: usize,
+    },
+    /// 表情包与自定义收藏表情查询（来自 emoticon/emoticon.db）
+    Emoticons {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+        #[serde(default = "default_limit_50")]
+        limit: usize,
+    },
 }
 
 /// daemon 的响应

@@ -1,8 +1,10 @@
 pub mod attachments;
+pub mod avatars;
 pub mod biz_articles;
 pub mod contacts;
 pub mod daemon_cmd;
 pub mod doctor;
+pub mod emoticons;
 pub mod export;
 pub mod extract;
 pub mod favorites;
@@ -326,13 +328,13 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// 列出某会话的图片附件，返回不透明 attachment_id
+    /// 列出某会话的附件（图片 / 视频 / 文件），返回不透明 attachment_id
     Attachments {
         /// 会话名称（显示名、完整微信号、wxid 或群 username）
         chat: String,
-        /// 类型（当前仅支持 image）
+        /// 类型过滤：image / video / file / all（可多选，默认 image）
         #[arg(long = "kind", value_name = "KIND",
-              value_parser = ["image", "img"])]
+              value_parser = ["image", "img", "video", "vid", "file", "all"])]
         kinds: Vec<String>,
         /// 显示数量
         #[arg(short = 'n', long, default_value = "50")]
@@ -350,7 +352,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// 把单个 attachment_id 对应的资源解密写到指定文件路径
+    /// 提取单个附件（图片自动解密，视频/文件通过 hardlink.db 定位复制）
     Extract {
         /// 由 `wx attachments` 输出的不透明 ID（base64url 字符串）
         attachment_id: String,
@@ -363,6 +365,36 @@ enum Commands {
         /// 不转码，直接写出解密后的原始文件（例如微信私有 wxgf）
         #[arg(long)]
         raw: bool,
+        /// 输出 JSON（默认 YAML）
+        #[arg(long)]
+        json: bool,
+    },
+    /// 查询或导出联系人本地头像（来自 head_image/head_image.db）
+    Avatars {
+        /// 限定联系人（可重复传多个；支持显示名、完整微信号、wxid）
+        #[arg(long = "user")]
+        users: Vec<String>,
+        /// 导出头像图片到指定目录（省略时仅列出元信息）
+        #[arg(short = 'o', long)]
+        output_dir: Option<std::path::PathBuf>,
+        /// 最多显示/导出条数
+        #[arg(short = 'n', long, default_value = "50")]
+        limit: usize,
+        /// 输出 JSON（默认 YAML）
+        #[arg(long)]
+        json: bool,
+    },
+    /// 查询或备份导出微信表情包与自定义收藏表情（来自 emoticon/emoticon.db）
+    Emoticons {
+        /// 按表情包名、表情文案或 MD5 过滤
+        #[arg(short = 'q', long)]
+        query: Option<String>,
+        /// 最多显示表情包/自定义表情条数
+        #[arg(short = 'n', long, default_value = "50")]
+        limit: usize,
+        /// 导出目录（写出 emoticons.json 清单并下载自定义表情与表情包封面）
+        #[arg(long)]
+        export: Option<std::path::PathBuf>,
         /// 输出 JSON（默认 YAML）
         #[arg(long)]
         json: bool,
@@ -694,6 +726,18 @@ fn dispatch(cli: Cli) -> Result<()> {
             raw,
             json,
         } => extract::cmd_extract(attachment_id, output, overwrite, raw, json),
+        Commands::Avatars {
+            users,
+            output_dir,
+            limit,
+            json,
+        } => avatars::cmd_avatars(users, output_dir, limit, json),
+        Commands::Emoticons {
+            query,
+            limit,
+            export,
+            json,
+        } => emoticons::cmd_emoticons(query, limit, export, json),
         Commands::Daemon { cmd } => daemon_cmd::cmd_daemon(cmd),
         Commands::Doctor { json, fix } => doctor::cmd_doctor(json, fix),
         Commands::Key { action } => match action {

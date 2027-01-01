@@ -167,10 +167,13 @@ pub fn cmd_sns_collect(opts: CollectOpts) -> Result<()> {
     });
     write_jsonl_atomic(&jsonl_path, &all_posts)?;
 
+    // 导出所有帖子的作者头像（来自 head_image.db，最佳努力，不影响主流程）
+    let avatar_map = export_post_avatars(&out_dir, &all_posts);
+
     // 按月生成根目录 Markdown（向下相对路径 media/...，避免 ../ 被预览器拦截）
     let months = write_monthly_markdown(&out_dir, &all_posts)?;
     // 生成离线可双击打开的 index.html + posts_data.js（绕开 file:// fetch CORS）
-    write_html_viewer(&out_dir, &all_posts)?;
+    write_html_viewer(&out_dir, &all_posts, &avatar_map)?;
 
     let summary = json!({
         "updated_at": Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
@@ -181,6 +184,7 @@ pub fn cmd_sns_collect(opts: CollectOpts) -> Result<()> {
         "media_downloaded": media_downloaded,
         "media_skipped": media_skipped,
         "media_failed": media_failed,
+        "avatars_matched": avatar_map.len(),
         "markdown_months": months.len(),
         "html_viewer": out_dir.join("index.html").to_string_lossy(),
     });
@@ -657,7 +661,46 @@ fn write_monthly_markdown(out_dir: &Path, posts: &[Value]) -> Result<Vec<String>
     Ok(months)
 }
 
-fn write_html_viewer(out_dir: &Path, posts: &[Value]) -> Result<()> {
+fn export_post_avatars(out_dir: &Path, posts: &[Value]) -> HashMap<String, String> {
+    let mut users: Vec<String> = posts
+        .iter()
+        .filter_map(|p| p.get("author_username").and_then(|v| v.as_str()))
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    users.sort();
+    users.dedup();
+    if users.is_empty() {
+        return HashMap::new();
+    }
+    let avatars_dir = out_dir.join("avatars");
+    let resp = match transport::send(Request::Avatars {
+        users: Some(users),
+        output_dir: Some(avatars_dir.to_string_lossy().into_owned()),
+        limit: usize::MAX,
+    }) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("[sns-collect] 导出联系人头像失败（跳过）: {:#}", e);
+            return HashMap::new();
+        }
+    };
+    let mut out = HashMap::new();
+    if let Some(obj) = resp.data.get("avatars").and_then(|v| v.as_object()) {
+        for (uname, fname) in obj {
+            if let Some(f) = fname.as_str() {
+                out.insert(uname.clone(), format!("avatars/{f}"));
+            }
+        }
+    }
+    out
+}
+
+fn write_html_viewer(
+    out_dir: &Path,
+    posts: &[Value],
+    avatar_map: &HashMap<String, String>,
+) -> Result<()> {
     // 精简前端需要的数据字段，输出 posts_data.js 供 file:// 直接 <script> 加载
     let slim: Vec<Value> = posts
         .iter()
@@ -683,6 +726,11 @@ fn write_html_viewer(out_dir: &Path, posts: &[Value]) -> Result<()> {
                     if !v.is_null() && v.as_str().map(|s| !s.is_empty()).unwrap_or(true) {
                         obj.insert(key.into(), v.clone());
                     }
+                }
+            }
+            if let Some(uname) = p.get("author_username").and_then(|v| v.as_str()) {
+                if let Some(rel) = avatar_map.get(uname) {
+                    obj.insert("avatar".into(), Value::String(rel.clone()));
                 }
             }
             Value::Object(obj)
@@ -737,7 +785,10 @@ const HTML_VIEWER_TEMPLATE: &str = r#"<!doctype html>
   .stats { max-width: 820px; margin: 8px auto 0; font-size: 12px; color: var(--muted); }
   main { max-width: 820px; margin: 16px auto 48px; padding: 0 12px; display: flex; flex-direction: column; gap: 12px; }
   article { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
-  .meta { display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; margin-bottom: 8px; }
+  .head { display: flex; gap: 10px; align-items: flex-start; margin-bottom: 10px; }
+  .avatar { width: 38px; height: 38px; border-radius: 8px; object-fit: cover; flex: 0 0 38px; background: var(--chip); cursor: pointer; }
+  .avatar-fallback { width: 38px; height: 38px; border-radius: 8px; flex: 0 0 38px; background: var(--chip); color: var(--muted); display: flex; align-items: center; justify-content: center; font-weight: 600; font-size: 15px; cursor: pointer; }
+  .meta { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: baseline; min-width: 0; }
   .author { font-weight: 600; color: var(--accent); font-size: 15px; cursor: pointer; max-width: 100%; overflow-wrap: anywhere; }
   .time, .loc, .app-tag { font-size: 12px; color: var(--muted); }
   .loc-link { color: var(--muted); text-decoration: none; }
@@ -852,12 +903,25 @@ for (const [a, c] of sortedAuthors) {
 
 function renderCard(p) {
   const art = document.createElement('article');
-  const meta = document.createElement('div'); meta.className = 'meta';
+  const head = document.createElement('div'); head.className = 'head';
   const rawAuthor = p.author || '未知';
+  const filterByAuthor = () => { aEl.value = rawAuthor; applyFilter(); };
+  if (p.avatar) {
+    const av = document.createElement('img'); av.className = 'avatar'; av.loading = 'lazy'; av.src = p.avatar; av.alt = '';
+    av.title = rawAuthor; av.onclick = filterByAuthor;
+    head.append(av);
+  } else {
+    const av = document.createElement('div'); av.className = 'avatar-fallback';
+    const label = formatAuthor(rawAuthor, 10);
+    av.textContent = label.startsWith('陌生人') ? '?' : Array.from(label)[0] || '?';
+    av.title = rawAuthor; av.onclick = filterByAuthor;
+    head.append(av);
+  }
+  const meta = document.createElement('div'); meta.className = 'meta';
   const au = document.createElement('span'); au.className = 'author';
   au.textContent = formatAuthor(rawAuthor, 40);
   au.title = rawAuthor;
-  au.onclick = () => { aEl.value = rawAuthor; applyFilter(); };
+  au.onclick = filterByAuthor;
   const tm = document.createElement('span'); tm.className = 'time'; tm.textContent = p.time || '';
   meta.append(au, tm);
   if (p.location) {
@@ -881,7 +945,8 @@ function renderCard(p) {
     const tag = document.createElement('span'); tag.className = 'app-tag'; tag.textContent = p.app_name;
     meta.append(tag);
   }
-  art.append(meta);
+  head.append(meta);
+  art.append(head);
 
   if (p.content) {
     const c = document.createElement('p'); c.className = 'content'; c.textContent = p.content; art.append(c);
@@ -1051,7 +1116,7 @@ mod tests {
         assert!(md.contains("![](media/2026-12/1_0.jpg)"));
         assert!(!md.contains("../media/"));
 
-        write_html_viewer(&dir, &posts).unwrap();
+        write_html_viewer(&dir, &posts, &HashMap::new()).unwrap();
         let data_js = std::fs::read_to_string(dir.join("posts_data.js")).unwrap();
         assert!(!data_js.contains("</script>"));
         assert!(dir.join("index.html").is_file());

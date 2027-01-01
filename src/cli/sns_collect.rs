@@ -167,8 +167,10 @@ pub fn cmd_sns_collect(opts: CollectOpts) -> Result<()> {
     });
     write_jsonl_atomic(&jsonl_path, &all_posts)?;
 
-    // 按月生成 Markdown
+    // 按月生成根目录 Markdown（向下相对路径 media/...，避免 ../ 被预览器拦截）
     let months = write_monthly_markdown(&out_dir, &all_posts)?;
+    // 生成离线可双击打开的 index.html + posts_data.js（绕开 file:// fetch CORS）
+    write_html_viewer(&out_dir, &all_posts)?;
 
     let summary = json!({
         "updated_at": Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
@@ -180,6 +182,7 @@ pub fn cmd_sns_collect(opts: CollectOpts) -> Result<()> {
         "media_skipped": media_skipped,
         "media_failed": media_failed,
         "markdown_months": months.len(),
+        "html_viewer": out_dir.join("index.html").to_string_lossy(),
     });
     write_json_atomic(&out_dir.join("state.json"), &summary)?;
 
@@ -563,9 +566,6 @@ fn write_json_atomic(target: &Path, value: &Value) -> Result<()> {
 }
 
 fn write_monthly_markdown(out_dir: &Path, posts: &[Value]) -> Result<Vec<String>> {
-    let md_dir = out_dir.join("markdown");
-    std::fs::create_dir_all(&md_dir)?;
-
     let mut by_month: BTreeMap<String, Vec<&Value>> = BTreeMap::new();
     for p in posts {
         by_month.entry(post_month(p)).or_default().push(p);
@@ -622,21 +622,20 @@ fn write_monthly_markdown(out_dir: &Path, posts: &[Value]) -> Result<Vec<String>
             if let Some(locals) = p.get("local_media").and_then(|v| v.as_array()) {
                 for rel_v in locals {
                     let Some(rel) = rel_v.as_str() else { continue };
-                    let md_rel = format!("../{rel}");
                     if rel.ends_with(".mp4") {
-                        buf.push_str(&format!("[视频]({md_rel})\n\n"));
+                        buf.push_str(&format!("[视频]({rel})\n\n"));
                     } else if !rel.ends_with(".wxgf") {
-                        buf.push_str(&format!("![]({md_rel})\n\n"));
+                        buf.push_str(&format!("![]({rel})\n\n"));
                     } else {
-                        buf.push_str(&format!("[WXGF图片]({md_rel})\n\n"));
+                        buf.push_str(&format!("[WXGF图片]({rel})\n\n"));
                     }
                 }
             }
             buf.push_str("---\n\n");
         }
 
-        let md_path = md_dir.join(format!("{month}.md"));
-        let tmp = md_dir.join(format!("{month}.md.tmp"));
+        let md_path = out_dir.join(format!("{month}.md"));
+        let tmp = out_dir.join(format!("{month}.md.tmp"));
         std::fs::write(&tmp, buf)?;
         std::fs::rename(&tmp, &md_path)?;
         months.push(month);
@@ -644,6 +643,222 @@ fn write_monthly_markdown(out_dir: &Path, posts: &[Value]) -> Result<Vec<String>
 
     Ok(months)
 }
+
+fn write_html_viewer(out_dir: &Path, posts: &[Value]) -> Result<()> {
+    // 精简前端需要的数据字段，输出 posts_data.js 供 file:// 直接 <script> 加载
+    let slim: Vec<Value> = posts
+        .iter()
+        .map(|p| {
+            let mut obj = serde_json::Map::new();
+            for key in [
+                "tid",
+                "timestamp",
+                "time",
+                "author",
+                "author_username",
+                "content",
+                "location",
+                "link_title",
+                "link_url",
+                "finder_feed",
+                "local_media",
+            ] {
+                if let Some(v) = p.get(key) {
+                    if !v.is_null() && v.as_str().map(|s| !s.is_empty()).unwrap_or(true) {
+                        obj.insert(key.into(), v.clone());
+                    }
+                }
+            }
+            Value::Object(obj)
+        })
+        .collect();
+
+    let payload = serde_json::to_string(&slim)?
+        .replace("</", "<\\/")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
+    let data_js = format!("window.__WX_SNS_POSTS__ = {payload};\n");
+    let data_path = out_dir.join("posts_data.js");
+    let data_tmp = out_dir.join("posts_data.js.tmp");
+    std::fs::write(&data_tmp, data_js)?;
+    std::fs::rename(&data_tmp, &data_path)?;
+
+    let html_path = out_dir.join("index.html");
+    let html_tmp = out_dir.join("index.html.tmp");
+    std::fs::write(&html_tmp, HTML_VIEWER_TEMPLATE)?;
+    std::fs::rename(&html_tmp, &html_path)?;
+    Ok(())
+}
+
+const HTML_VIEWER_TEMPLATE: &str = r#"<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>微信朋友圈离线归档</title>
+<style>
+  :root {
+    --bg: #f5f5f7; --card: #ffffff; --text: #1c1c1e; --muted: #6e6e73;
+    --border: #e5e5ea; --accent: #07c160; --link: #1f6feb; --chip: #f0f2f5;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #111214; --card: #1b1d21; --text: #e6e7ea; --muted: #9a9da6;
+      --border: #2c2f36; --accent: #25d366; --link: #58a6ff; --chip: #252830;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; background: var(--bg); color: var(--text); }
+  header { position: sticky; top: 0; z-index: 10; background: var(--card); border-bottom: 1px solid var(--border); padding: 12px 16px; }
+  .bar { max-width: 820px; margin: 0 auto; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .bar h1 { font-size: 16px; margin: 0 8px 0 0; white-space: nowrap; }
+  input, select, button { font: inherit; font-size: 13px; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg); color: var(--text); }
+  input[type="search"] { flex: 1 1 200px; }
+  label.chk { display: flex; align-items: center; gap: 4px; font-size: 13px; color: var(--muted); cursor: pointer; }
+  .stats { max-width: 820px; margin: 8px auto 0; font-size: 12px; color: var(--muted); }
+  main { max-width: 820px; margin: 16px auto 48px; padding: 0 12px; display: flex; flex-direction: column; gap: 12px; }
+  article { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
+  .meta { display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; margin-bottom: 8px; }
+  .author { font-weight: 600; color: var(--accent); font-size: 15px; cursor: pointer; }
+  .time, .loc { font-size: 12px; color: var(--muted); }
+  .content { white-space: pre-wrap; word-break: break-word; line-height: 1.6; font-size: 14px; margin: 0 0 10px; }
+  .card-link { display: block; padding: 10px 12px; border-radius: 8px; background: var(--chip); color: var(--link); text-decoration: none; font-size: 13px; margin-bottom: 10px; word-break: break-all; }
+  .finder { padding: 10px 12px; border-radius: 8px; background: var(--chip); font-size: 13px; color: var(--muted); margin-bottom: 10px; }
+  .grid { display: grid; gap: 6px; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .grid.one { grid-template-columns: minmax(0, 360px); }
+  .grid.two { grid-template-columns: repeat(2, minmax(0, 240px)); }
+  .grid img { width: 100%; aspect-ratio: 1 / 1; object-fit: cover; border-radius: 6px; cursor: zoom-in; background: var(--chip); display: block; }
+  .grid.one img { aspect-ratio: auto; max-height: 460px; object-fit: contain; }
+  video { width: 100%; max-width: 480px; max-height: 480px; border-radius: 8px; background: #000; display: block; margin-top: 6px; }
+  .more { margin: 16px auto; display: block; padding: 10px 24px; cursor: pointer; background: var(--card); }
+  #lightbox { position: fixed; inset: 0; background: rgba(0,0,0,0.88); display: none; align-items: center; justify-content: center; z-index: 100; padding: 20px; }
+  #lightbox.open { display: flex; }
+  #lightbox img { max-width: 95vw; max-height: 95vh; object-fit: contain; border-radius: 6px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="bar">
+    <h1>朋友圈归档</h1>
+    <input id="q" type="search" placeholder="搜索正文 / 作者 / 链接 / 地点...">
+    <select id="month"><option value="">全部月份</option></select>
+    <select id="author"><option value="">全部联系人</option></select>
+    <label class="chk"><input id="hasMedia" type="checkbox"> 仅看含图/视频</label>
+  </div>
+  <div class="stats" id="stats"></div>
+</header>
+<main id="feed"></main>
+<button id="more" class="more" style="display:none">加载更多</button>
+<div id="lightbox"><img id="lbImg" alt=""></div>
+<script src="posts_data.js"></script>
+<script>
+const POSTS = window.__WX_SNS_POSTS__ || [];
+const PAGE = 50;
+let filtered = POSTS, shown = 0;
+
+const qEl = document.getElementById('q');
+const mEl = document.getElementById('month');
+const aEl = document.getElementById('author');
+const hmEl = document.getElementById('hasMedia');
+const feedEl = document.getElementById('feed');
+const statsEl = document.getElementById('stats');
+const moreEl = document.getElementById('more');
+const lb = document.getElementById('lightbox');
+const lbImg = document.getElementById('lbImg');
+
+const months = [...new Set(POSTS.map(p => (p.time || '').slice(0, 7)).filter(Boolean))].sort().reverse();
+for (const m of months) { const o = document.createElement('option'); o.value = o.textContent = m; mEl.appendChild(o); }
+const authorCounts = new Map();
+for (const p of POSTS) { const a = p.author || '未知'; authorCounts.set(a, (authorCounts.get(a) || 0) + 1); }
+for (const [a, c] of [...authorCounts.entries()].sort((x, y) => y[1] - x[1])) {
+  const o = document.createElement('option'); o.value = a; o.textContent = `${a} (${c})`; aEl.appendChild(o);
+}
+
+function renderCard(p) {
+  const art = document.createElement('article');
+  const meta = document.createElement('div'); meta.className = 'meta';
+  const au = document.createElement('span'); au.className = 'author'; au.textContent = p.author || '未知';
+  au.onclick = () => { aEl.value = p.author || '未知'; applyFilter(); };
+  const tm = document.createElement('span'); tm.className = 'time'; tm.textContent = p.time || '';
+  meta.append(au, tm);
+  if (p.location) { const loc = document.createElement('span'); loc.className = 'loc'; loc.textContent = '📍 ' + p.location; meta.append(loc); }
+  art.append(meta);
+
+  if (p.content) {
+    const c = document.createElement('p'); c.className = 'content'; c.textContent = p.content; art.append(c);
+  }
+  if (p.link_url) {
+    const a = document.createElement('a'); a.className = 'card-link'; a.href = p.link_url; a.target = '_blank'; a.rel = 'noreferrer';
+    a.textContent = '🔗 ' + (p.link_title || p.link_url); art.append(a);
+  }
+  if (p.finder_feed) {
+    const f = document.createElement('div'); f.className = 'finder';
+    const parts = [p.finder_feed.nickname, p.finder_feed.desc].filter(Boolean);
+    f.textContent = '🎬 视频号：' + parts.join(' — '); art.append(f);
+  }
+
+  const locals = p.local_media || [];
+  const videos = locals.filter(r => r.endsWith('.mp4'));
+  const thumbSet = new Set(locals.filter(r => /_thumb\.[^.]+$/.test(r)));
+  const imgs = locals.filter(r => !r.endsWith('.mp4') && !r.endsWith('.wxgf') && !(videos.length && thumbSet.has(r)));
+
+  if (imgs.length) {
+    const g = document.createElement('div');
+    g.className = 'grid' + (imgs.length === 1 ? ' one' : imgs.length === 2 || imgs.length === 4 ? ' two' : '');
+    for (const src of imgs) {
+      const im = document.createElement('img'); im.loading = 'lazy'; im.src = src; im.alt = '';
+      im.onclick = () => { lbImg.src = src; lb.classList.add('open'); };
+      g.append(im);
+    }
+    art.append(g);
+  }
+  for (const vsrc of videos) {
+    const stem = vsrc.replace(/\.mp4$/, '');
+    const poster = locals.find(r => r.startsWith(stem + '_thumb.'));
+    const v = document.createElement('video'); v.controls = true; v.preload = 'metadata'; v.src = vsrc;
+    if (poster) v.poster = poster;
+    art.append(v);
+  }
+  return art;
+}
+
+function appendMore() {
+  const frag = document.createDocumentFragment();
+  const end = Math.min(shown + PAGE, filtered.length);
+  for (let i = shown; i < end; i++) frag.append(renderCard(filtered[i]));
+  feedEl.append(frag);
+  shown = end;
+  moreEl.style.display = shown < filtered.length ? 'block' : 'none';
+  statsEl.textContent = `显示 ${shown} / ${filtered.length} 条（总归档 ${POSTS.length} 条）`;
+}
+
+function applyFilter() {
+  const q = qEl.value.trim().toLowerCase();
+  const m = mEl.value, a = aEl.value, hm = hmEl.checked;
+  filtered = POSTS.filter(p => {
+    if (m && !(p.time || '').startsWith(m)) return false;
+    if (a && (p.author || '未知') !== a) return false;
+    if (hm && !(p.local_media && p.local_media.length)) return false;
+    if (q) {
+      const hay = [p.author, p.content, p.link_title, p.location, p.finder_feed && p.finder_feed.nickname, p.finder_feed && p.finder_feed.desc].filter(Boolean).join('\n').toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+  feedEl.innerHTML = ''; shown = 0; appendMore();
+}
+
+let timer;
+qEl.oninput = () => { clearTimeout(timer); timer = setTimeout(applyFilter, 120); };
+mEl.onchange = aEl.onchange = hmEl.onchange = applyFilter;
+moreEl.onclick = appendMore;
+lb.onclick = () => lb.classList.remove('open');
+document.onkeydown = e => { if (e.key === 'Escape') lb.classList.remove('open'); };
+applyFilter();
+</script>
+</body>
+</html>
+"#;
 
 #[cfg(test)]
 mod tests {
@@ -700,5 +915,31 @@ mod tests {
         let parsed: Value = serde_json::from_str(raw.trim()).unwrap();
         assert_eq!(parsed["content"], "a\u{2028}b\u{2029}c");
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn monthly_markdown_and_html_use_downward_media_paths() {
+        let dir = std::env::temp_dir().join(format!("wx_sns_viewer_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let posts = vec![json!({
+            "tid": 1,
+            "timestamp": 1798777433,
+            "time": "2026-12-31 20:23",
+            "author": "Alice",
+            "content": "hello </script>",
+            "local_media": ["media/2026-12/1_0.jpg"]
+        })];
+        let months = write_monthly_markdown(&dir, &posts).unwrap();
+        assert_eq!(months, vec!["2026-12"]);
+        let md = std::fs::read_to_string(dir.join("2026-12.md")).unwrap();
+        assert!(md.contains("![](media/2026-12/1_0.jpg)"));
+        assert!(!md.contains("../media/"));
+
+        write_html_viewer(&dir, &posts).unwrap();
+        let data_js = std::fs::read_to_string(dir.join("posts_data.js")).unwrap();
+        assert!(!data_js.contains("</script>"));
+        assert!(dir.join("index.html").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

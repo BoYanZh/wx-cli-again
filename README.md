@@ -270,7 +270,7 @@ wx sns-collect -o ./sns-backup --no-video        # 自定义输出目录，仅�
 
 - **sns-notifications** 返回互动通知：`type`（`like`/`comment`）、`from_nickname`、`content`（评论正文）、`feed_preview` + `feed_author`（对应原帖）
 - **sns-feed** / **sns-search** 返回朋友圈帖子：`author`、`content`（正文）、`content_type`、转发链接 `link_title`/`link_url`、视频号 `finder_feed`、`media`、`media_count`、`location`、`timestamp`；`media` 字段含每张图/视频的 id/url/thumb/key/enc_key/token/md5/enc_idx/size，供下游做图片代理或离线渲染。`media_count = media.len()`，按 DOM 解析的合法 `<media>` 子节点计数（malformed XML 返回 0）
-- **sns-collect** 按 `tid` 去重增量落盘：`posts.jsonl` + 按月 `markdown/YYYY-MM.md` + `media/YYYY-MM/`（自动完成 ISAAC-64 图片全量与视频前 128KB 解密，已下载文件断点跳过） + `state.json`
+- **sns-collect** 按 `tid` 去重增量落盘：`posts.jsonl` + 根目录按月 `YYYY-MM.md` + 离线画廊 `index.html`（配合 `posts_data.js`，双击即可离线看图看视频） + `media/YYYY-MM/`（自动完成 ISAAC-64 图片全量与视频前 128KB 解密，已下载文件断点跳过） + `state.json`
 
 朋友圈数据只覆盖你本地刷到过的帖子（微信 app 按需下载）。
 

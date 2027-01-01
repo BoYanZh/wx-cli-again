@@ -415,6 +415,8 @@ wx (CLI) ──Unix socket──▶ wx-daemon (后台进程)
 
 daemon 首次解密后将数据库和 mtime 持久化到 `~/.wx-cli/cache/`。重启后 mtime 未变则直接复用，无需重解密。
 
+各微信 4.x 本地数据库的接入状态、已提取字段与能力边界见 [docs/db-coverage.md](docs/db-coverage.md)。
+
 ```
 ~/.wx-cli/
 ├── config.json       # 配置

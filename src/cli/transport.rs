@@ -7,23 +7,21 @@ use std::time::Duration;
 use crate::config;
 use crate::ipc::{Request, Response};
 
-#[cfg(unix)]
-const STARTUP_TIMEOUT_SECS: u64 = 15;
-#[cfg(unix)]
-const STOP_TIMEOUT_MS: u64 = 2_000;
-
-/// Windows 单次请求的响应等待上限（与 Unix 的 120s 读超时对齐）。
-#[cfg(windows)]
-const WINDOWS_IO_TIMEOUT_SECS: u64 = 120;
-/// Windows ping 的超时：只用于判断 daemon 是否就绪，不需要等太久。
-#[cfg(windows)]
-const WINDOWS_PING_TIMEOUT_SECS: u64 = 3;
-/// Windows 启动 daemon 的总等待上限。
+/// daemon 启动/就绪等待上限。
 ///
-/// 不能沿用 Unix 的 15s：daemon 首次启动要预热（全量解密 contact/session/sns），
-/// 本机实测 15-40s，慢盘更久；15s 就报"启动超时"是误报。
-#[cfg(windows)]
-const WINDOWS_WARMUP_TIMEOUT_SECS: u64 = 300;
+/// 首次冷启动时 daemon 需要全量解密大库（大库上可能需要 ~120s），
+/// 15s 的旧超时会让用户误判为启动失败并反复重启，进而造成双 daemon 竞态。
+const STARTUP_TIMEOUT_SECS: u64 = 120;
+const STOP_TIMEOUT_MS: u64 = 3_000;
+
+/// `Request::Ping` 返回的实时状态
+#[derive(Debug, Clone)]
+pub struct DaemonPing {
+    pub pid: Option<u32>,
+    #[allow(dead_code)]
+    pub version: Option<String>,
+    pub contacts: Option<usize>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PidFile {
@@ -32,20 +30,25 @@ struct PidFile {
     exe: Option<PathBuf>,
 }
 
-/// 检查 daemon 是否存活
-pub fn is_alive() -> bool {
+/// 探测存活 daemon 并返回实时元数据（PID / 版本 / 联系人数量）
+pub fn ping_info() -> Option<DaemonPing> {
     #[cfg(unix)]
     {
-        ping_unix().unwrap_or(false)
+        ping_unix().ok().flatten()
     }
     #[cfg(windows)]
     {
-        ping_windows().unwrap_or(false)
+        ping_windows().ok().flatten()
     }
     #[cfg(not(any(unix, windows)))]
     {
-        false
+        None
     }
+}
+
+/// 检查 daemon 是否存活
+pub fn is_alive() -> bool {
+    ping_info().is_some()
 }
 
 /// 确保 daemon 运行，必要时自动启动
@@ -58,8 +61,23 @@ pub fn ensure_daemon() -> Result<()> {
     Ok(())
 }
 
-/// 停止 daemon（如果正在运行）
+/// 停止 daemon（优先走 IPC `Shutdown` 优雅退出，不依赖 PID 文件；失败再回退 PID 信号终止）
 pub fn stop_daemon() -> Result<()> {
+    let daemon_alive = is_alive();
+
+    // 1) 优先通过 IPC 发送优雅 Shutdown（即便 PID 文件缺失或损坏也能干净停服）
+    if daemon_alive && send_without_autostart(Request::Shutdown).is_ok() {
+        let deadline = std::time::Instant::now() + Duration::from_millis(STOP_TIMEOUT_MS);
+        while std::time::Instant::now() < deadline {
+            if !is_alive() {
+                cleanup_ipc_files();
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    // 2) 回退：通过 PID 文件或 Ping 返回的实时 PID 强制终止
     let pid_path = config::pid_path();
     let pid_file = read_pid_file(&pid_path)?;
     let daemon_alive = is_alive();
@@ -80,7 +98,7 @@ pub fn stop_daemon() -> Result<()> {
         }
         None if daemon_alive => {
             bail!(
-                "daemon 正在运行，但 {} 缺失或损坏，无法安全停止",
+                "daemon 正在运行，优雅停止超时且 {} 缺失或损坏，无法安全停止",
                 pid_path.display()
             );
         }
@@ -108,7 +126,8 @@ fn preflight_cli_dir_writable() -> Result<()> {
         }
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
             let dir = cli_dir.display();
-            if cfg!(unix) {
+            #[cfg(unix)]
+            {
                 bail!(
                     "无法写入 {dir}（权限不足）\n\n\
                      这通常是老版本的 `sudo wx init` 把目录属主留成了 root。\n\
@@ -116,7 +135,30 @@ fn preflight_cli_dir_writable() -> Result<()> {
                      sudo chown -R $(whoami) {dir}\n\n\
                      （新版已修复此问题，下次 init 不会再发生）",
                 )
-            } else {
+            }
+            #[cfg(windows)]
+            {
+                if let Some(rid) = windows_process_integrity_rid() {
+                    if rid < 0x2000 {
+                        let exe_display = std::env::current_exe()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|_| "wx.exe".to_string());
+                        bail!(
+                            "无法写入 {dir}（当前进程处于 Windows Low Integrity 低完整性级别，RID=0x{rid:x}）\n\n\
+                             这通常是因为 wx.exe 是在 Agent 沙箱目录下载的，继承了 Low Mandatory Level (NW) 标签，\n\
+                             导致普通权限运行时被 Windows 禁止写入用户目录。\n\n\
+                             修复方式（任选其一）：\n  \
+                             1. 用官方安装脚本重新安装到 %LOCALAPPDATA%\\wx-cli（推荐）\n  \
+                             2. 将 wx.exe 复制到普通用户目录（如 %LOCALAPPDATA%\\wx-cli\\wx.exe）\n  \
+                             3. 解除当前二进制的低完整性标签：\n\n    \
+                                icacls \"{exe_display}\" /setintegritylevel Medium"
+                        );
+                    }
+                }
+                bail!("无法写入 {dir}: {e}")
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
                 bail!("无法写入 {dir}: {e}")
             }
         }
@@ -127,11 +169,12 @@ fn preflight_cli_dir_writable() -> Result<()> {
 /// 启动 daemon 进程（自身二进制，设置 WX_DAEMON_MODE=1）
 fn start_daemon() -> Result<()> {
     let exe = std::env::current_exe().context("无法获取当前可执行文件路径")?;
-    let child_pid: u32;
 
     // 预检：当前用户是否能写 ~/.wx-cli/。如果不能，给出可操作的错误信息，
-    // 而不是 spawn 一个注定失败的 daemon 然后超时 15s。
+    // 而不是 spawn 一个注定失败的 daemon 然后长时间超时。
     preflight_cli_dir_writable()?;
+
+    let mut child: std::process::Child;
 
     #[cfg(unix)]
     {
@@ -161,8 +204,7 @@ fn start_daemon() -> Result<()> {
                 Ok(())
             });
         }
-        let child = cmd.spawn().context("无法启动 daemon 进程")?;
-        child_pid = child.id();
+        child = cmd.spawn().context("无法启动 daemon 进程")?;
     }
 
     #[cfg(windows)]
@@ -179,7 +221,7 @@ fn start_daemon() -> Result<()> {
             .and_then(|f| f.try_clone().map(|g| (f, g)))
             .map(|(f, g)| (std::process::Stdio::from(f), std::process::Stdio::from(g)))
             .unwrap_or_else(|_| (std::process::Stdio::null(), std::process::Stdio::null()));
-        let child = std::process::Command::new(&exe)
+        child = std::process::Command::new(&exe)
             .env("WX_DAEMON_MODE", "1")
             .stdin(std::process::Stdio::null())
             .stdout(stdout_stdio)
@@ -187,27 +229,44 @@ fn start_daemon() -> Result<()> {
             .creation_flags(WIN_CREATE_NO_WINDOW | WIN_CREATE_NEW_PROCESS_GROUP)
             .spawn()
             .context("无法启动 daemon 进程")?;
-        child_pid = child.id();
     }
 
-    // 等待 daemon 就绪
-    #[cfg(unix)]
-    wait_daemon_ready(child_pid, &exe)?;
-    #[cfg(windows)]
-    wait_daemon_ready_windows(child_pid, &exe)?;
+    let child_pid = child.id();
 
-    Ok(())
-}
-
-/// Unix：等待 daemon 建好 socket（最多 STARTUP_TIMEOUT_SECS 秒），行为与旧版一致。
-#[cfg(unix)]
-fn wait_daemon_ready(child_pid: u32, exe: &Path) -> Result<()> {
+    // 等待 daemon 就绪（最多 STARTUP_TIMEOUT_SECS 秒）
+    let mut hinted = false;
     let deadline = std::time::Instant::now() + Duration::from_secs(STARTUP_TIMEOUT_SECS);
+    let start = std::time::Instant::now();
+    // 子进程退出时刻：daemon 启动即退（缺 config / keys 文件、权限等），
+    // 或让位给已有实例（单实例锁）。前者要快速失败，后者要继续等它就绪。
+    let mut child_exited_at: Option<std::time::Instant> = None;
     while std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(300));
+        if !hinted && start.elapsed() >= Duration::from_secs(20) {
+            hinted = true;
+            eprintln!("等待 wx-daemon 就绪（首次冷启动需解密数据库，可能耗时 1-2 分钟）…");
+        }
         if is_alive() {
-            write_pid_file(child_pid, exe)?;
+            // 仅当本进程启动的 daemon 仍在运行时才写 pid 文件；
+            // 若已退出则是让位给已有实例，避免用死 PID 覆盖。
+            let child_running =
+                child_exited_at.is_none() && matches!(child.try_wait(), Ok(None));
+            if child_running {
+                write_pid_file(child_pid, &exe)?;
+            }
             return Ok(());
+        }
+        if child_exited_at.is_none() && matches!(child.try_wait(), Ok(Some(_))) {
+            child_exited_at = Some(std::time::Instant::now());
+        }
+        // 启动即退出且 10s 内没有任何实例就绪：快速失败
+        if let Some(t0) = child_exited_at {
+            if t0.elapsed() >= Duration::from_secs(10) {
+                bail!(
+                    "wx-daemon 启动后立即退出\n请先运行 wx init 初始化，并查看日志: {}",
+                    config::log_path().display()
+                )
+            }
         }
     }
 
@@ -216,76 +275,6 @@ fn wait_daemon_ready(child_pid: u32, exe: &Path) -> Result<()> {
         STARTUP_TIMEOUT_SECS,
         config::log_path().display()
     )
-}
-
-/// Windows：等待 daemon 建好 named pipe 并完成首次预热。
-///
-/// daemon 只有在预热（全量解密 contact/session/sns）结束后才开始监听 pipe，
-/// 所以这段时间 ping 一定失败。这里把它当作正常进度打印出来，而不是 15s
-/// 就误报"启动超时"；同时把 daemon.log 最后一行带出来，卡住时能立刻看出是
-/// 预热慢还是已经报错退出。
-#[cfg(windows)]
-fn wait_daemon_ready_windows(child_pid: u32, exe: &Path) -> Result<()> {
-    let log_path = config::log_path();
-    let started = std::time::Instant::now();
-    let mut last_report = started;
-
-    eprintln!("等待 wx-daemon 就绪（首次启动需预热：全量解密 contact/session/sns，通常 15-60s）…");
-
-    loop {
-        std::thread::sleep(Duration::from_millis(300));
-        if is_alive() {
-            write_pid_file(child_pid, exe)?;
-            return Ok(());
-        }
-
-        let elapsed = started.elapsed();
-        if elapsed >= Duration::from_secs(WINDOWS_WARMUP_TIMEOUT_SECS) {
-            let tail = daemon_log_tail(&log_path)
-                .map(|line| format!("\n日志最后一行: {line}"))
-                .unwrap_or_default();
-            bail!(
-                "wx-daemon 仍未就绪（已等待 {}s，上限 {}s）{tail}\n\
-                 日志: {}\n\
-                 排查：\n  \
-                 1) 日志里最后是\"预热\"相关且还在推进 → 只是慢，稍后直接重试 `wx sessions`（daemon 就绪后会自动连上）；\n  \
-                 2) 日志尾是错误信息 → 按提示修复后 `wx daemon stop` 再重试；\n  \
-                 3) 日志没有任何新内容 → 确认 {} 进程没被杀、{} 可写。",
-                elapsed.as_secs(),
-                WINDOWS_WARMUP_TIMEOUT_SECS,
-                log_path.display(),
-                exe.display(),
-                config::cli_dir().display()
-            );
-        }
-
-        // 每 5s 报一次进度，避免用户以为 CLI 卡死
-        if last_report.elapsed() >= Duration::from_secs(5) {
-            last_report = std::time::Instant::now();
-            let tail = daemon_log_tail(&log_path)
-                .map(|line| format!("｜{line}"))
-                .unwrap_or_default();
-            eprintln!("  … 预热中（已 {}s）{tail}", elapsed.as_secs());
-        }
-    }
-}
-
-/// 读 daemon.log 的最后一条非空行（只看末尾 8KB，避免整文件读入）。
-#[cfg(windows)]
-fn daemon_log_tail(path: &Path) -> Option<String> {
-    use std::io::{Read, Seek, SeekFrom};
-
-    let mut file = std::fs::File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
-    file.seek(SeekFrom::Start(len.saturating_sub(8 * 1024))).ok()?;
-    let mut buf = Vec::new();
-    file.read_to_end(&mut buf).ok()?;
-    let text = String::from_utf8_lossy(&buf);
-    text.lines()
-        .rev()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .map(|line| line.to_string())
 }
 
 fn write_pid_file(pid: u32, exe: &Path) -> Result<()> {
@@ -326,12 +315,78 @@ fn cleanup_ipc_files() {
     let _ = std::fs::remove_file(config::pid_path());
 }
 
+#[cfg(windows)]
+pub(crate) fn windows_process_integrity_rid() -> Option<u32> {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{
+        GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel,
+        TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
+        let mut needed: u32 = 0;
+        let _ = GetTokenInformation(token, TokenIntegrityLevel, None, 0, &mut needed);
+        if needed == 0 || needed > 4096 {
+            let _ = CloseHandle(token);
+            return None;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let res = GetTokenInformation(
+            token,
+            TokenIntegrityLevel,
+            Some(buf.as_mut_ptr().cast()),
+            needed,
+            &mut needed,
+        );
+        let _ = CloseHandle(token);
+        res.ok()?;
+
+        let label = &*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL);
+        let sid = label.Label.Sid;
+        let count_ptr = GetSidSubAuthorityCount(sid);
+        if count_ptr.is_null() {
+            return None;
+        }
+        let count = *count_ptr;
+        if count == 0 {
+            return None;
+        }
+        let rid_ptr = GetSidSubAuthority(sid, (count - 1) as u32);
+        if rid_ptr.is_null() {
+            return None;
+        }
+        Some(*rid_ptr)
+    }
+}
+
+fn parse_ping_response(resp: Response) -> Option<DaemonPing> {
+    if !resp.ok || resp.data.get("pong").and_then(|p| p.as_bool()) != Some(true) {
+        return None;
+    }
+    Some(DaemonPing {
+        pid: resp.data.get("pid").and_then(|v| v.as_u64()).map(|v| v as u32),
+        version: resp
+            .data
+            .get("version")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        contacts: resp
+            .data
+            .get("contacts")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize),
+    })
+}
+
 #[cfg(unix)]
-fn ping_unix() -> Result<bool> {
+fn ping_unix() -> Result<Option<DaemonPing>> {
     use std::os::unix::net::UnixStream;
     let sock_path = config::sock_path();
     if !sock_path.exists() {
-        return Ok(false);
+        return Ok(None);
     }
     let mut stream = UnixStream::connect(&sock_path)?;
     stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
@@ -345,70 +400,49 @@ fn ping_unix() -> Result<bool> {
     reader.read_line(&mut line)?;
 
     let resp: Response = serde_json::from_str(&line)?;
-    Ok(resp.ok && resp.data.get("pong").and_then(|p| p.as_bool()) == Some(true))
+    Ok(parse_ping_response(resp))
 }
 
 #[cfg(windows)]
-fn ping_windows() -> Result<bool> {
-    use interprocess::local_socket::{prelude::*, GenericNamespaced, Stream};
-
-    let name = "wx-cli-daemon".to_ns_name::<GenericNamespaced>()?;
-    let stream = Stream::connect(name)?;
-    let mut reader = BufReader::new(stream);
-
-    let req = serde_json::to_string(&Request::Ping)? + "\n";
-    reader.get_mut().write_all(req.as_bytes())?;
-
-    let line = read_line_with_timeout(
-        reader,
-        Duration::from_secs(WINDOWS_PING_TIMEOUT_SECS),
-        "ping",
-    )?;
-
-    let resp: Response = serde_json::from_str(&line)?;
-    Ok(resp.ok && resp.data.get("pong").and_then(|p| p.as_bool()) == Some(true))
-}
-
-/// 从 named pipe 读一行，带超时。
-///
-/// interprocess 的 Windows named pipe 不支持 I/O 超时
-/// （`set_recv_timeout` 直接返回 `ErrorKind::Unsupported`），所以只能用
-/// "读线程 + 超时等待"：超时后读线程可能仍阻塞在 ReadFile 上，但 CLI 进程
-/// 随即退出，泄漏一个线程不影响结果（比无限期卡死好得多）。
-#[cfg(windows)]
-fn read_line_with_timeout(
-    reader: BufReader<interprocess::local_socket::Stream>,
+fn run_with_timeout<T: Send + 'static>(
     timeout: Duration,
-    what: &str,
-) -> Result<String> {
-    use std::sync::mpsc::{sync_channel, RecvTimeoutError};
-
-    let (tx, rx) = sync_channel(1);
+    op_name: &'static str,
+    f: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let mut reader = reader;
-        let mut line = String::new();
-        let result = reader.read_line(&mut line).map(|_| line);
-        let _ = tx.send(result);
+        let _ = tx.send(f());
     });
-
     match rx.recv_timeout(timeout) {
-        Ok(Ok(line)) => Ok(line),
-        Ok(Err(err)) => Err(err).with_context(|| format!("读取 daemon {what} 响应失败")),
-        Err(RecvTimeoutError::Timeout) => bail!(
-            "等待 daemon {what} 响应超时（>{timeout}s）\n\
-             最可能是 daemon 仍在首次预热（全量解密 contact/session/sns，通常 15-60s），也可能是 daemon 卡住了。\n\
-             排查：\n  \
-             1) 看日志尾部: {}（出现\"预热完成\"或\"监听\"后重试即可）；\n  \
-             2) 日志尾是报错 → 修复后 `wx daemon stop` 再重试；\n  \
-             3) 日志没有新内容 → daemon 可能已卡死，`wx daemon stop` 后重试。",
-            config::log_path().display(),
-            timeout = timeout.as_secs()
-        ),
-        Err(RecvTimeoutError::Disconnected) => bail!(
-            "daemon 连接已断开（{what} 读线程异常退出）\n请查看日志: {}",
-            config::log_path().display()
-        ),
+        Ok(res) => res,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            bail!("{} 超时（>{}s）", op_name, timeout.as_secs())
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            bail!("{} 通道异常关闭", op_name)
+        }
     }
+}
+
+#[cfg(windows)]
+fn ping_windows() -> Result<Option<DaemonPing>> {
+    run_with_timeout(Duration::from_secs(2), "连接 daemon ping", || {
+        use interprocess::local_socket::{prelude::*, GenericNamespaced, Stream};
+
+        let pipe_name = config::windows_pipe_name();
+        let name = pipe_name.as_str().to_ns_name::<GenericNamespaced>()?;
+        let stream = Stream::connect(name)?;
+        let mut reader = BufReader::new(stream);
+
+        let req = serde_json::to_string(&Request::Ping)? + "\n";
+        reader.get_mut().write_all(req.as_bytes())?;
+
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+
+        let resp: Response = serde_json::from_str(&line)?;
+        Ok(parse_ping_response(resp))
+    })
 }
 
 fn pid_belongs_to_daemon(pid_file: &PidFile) -> Result<bool> {
@@ -473,15 +507,25 @@ fn windows_pid_matches_daemon(pid: u32, expected_exe: Option<&Path>) -> Result<b
         Err(_) => return Ok(false),
     };
 
-    let mut buf = vec![0u16; 260];
+    let mut buf = vec![0u16; 1024];
     let mut len = buf.len() as u32;
     let actual = unsafe {
-        let result = QueryFullProcessImageNameW(
+        let mut result = QueryFullProcessImageNameW(
             handle,
             PROCESS_NAME_FORMAT(0),
             PWSTR(buf.as_mut_ptr()),
             &mut len,
         );
+        if result.is_err() {
+            buf.resize(4096, 0);
+            len = buf.len() as u32;
+            result = QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_FORMAT(0),
+                PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            );
+        }
         let _ = CloseHandle(handle);
         result
     };
@@ -585,7 +629,10 @@ fn terminate_pid_windows(pid: u32) -> Result<()> {
 /// 向 daemon 发送请求并返回响应
 pub fn send(req: Request) -> Result<Response> {
     ensure_daemon()?;
+    send_without_autostart(req)
+}
 
+fn send_without_autostart(req: Request) -> Result<Response> {
     #[cfg(unix)]
     {
         send_unix(req)
@@ -596,6 +643,7 @@ pub fn send(req: Request) -> Result<Response> {
     }
     #[cfg(not(any(unix, windows)))]
     {
+        let _ = req;
         bail!("不支持当前平台")
     }
 }
@@ -628,43 +676,30 @@ fn send_unix(req: Request) -> Result<Response> {
 
 #[cfg(windows)]
 fn send_windows(req: Request) -> Result<Response> {
-    use interprocess::local_socket::{prelude::*, GenericNamespaced, Stream};
+    run_with_timeout(Duration::from_secs(120), "daemon 请求", move || {
+        use interprocess::local_socket::{prelude::*, GenericNamespaced, Stream};
 
-    let name = "wx-cli-daemon"
-        .to_ns_name::<GenericNamespaced>()
-        .context("构造 pipe name 失败")?;
-    let stream = Stream::connect(name).context("连接 daemon named pipe 失败")?;
+        let pipe_name = config::windows_pipe_name();
+        let name = pipe_name
+            .as_str()
+            .to_ns_name::<GenericNamespaced>()
+            .context("构造 pipe name 失败")?;
+        let stream = Stream::connect(name).context("连接 daemon named pipe 失败")?;
 
-    // interprocess::Stream 同时实现 Read + Write，但需要拆分读写端
-    let mut reader = BufReader::new(stream);
+        let mut reader = BufReader::new(stream);
 
-    let req_str = serde_json::to_string(&req)? + "\n";
-    reader
-        .get_mut()
-        .write_all(req_str.as_bytes())
-        .context("向 daemon 发送请求失败")?;
-    let _ = reader.get_mut().flush();
+        let req_str = serde_json::to_string(&req)? + "\n";
+        reader.get_mut().write_all(req_str.as_bytes())?;
 
-    // 与 Unix 的 120s 读超时对等（named pipe 不支持原生 I/O 超时，见
-    // `read_line_with_timeout`）。
-    let line = read_line_with_timeout(
-        reader,
-        Duration::from_secs(WINDOWS_IO_TIMEOUT_SECS),
-        "请求",
-    )?;
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
 
-    if line.trim().is_empty() {
-        bail!(
-            "daemon 关闭了连接、未返回任何响应\n请查看日志: {}",
-            config::log_path().display()
-        );
-    }
+        let resp: Response = serde_json::from_str(&line).context("解析 daemon 响应失败")?;
 
-    let resp: Response = serde_json::from_str(&line).context("解析 daemon 响应失败")?;
+        if !resp.ok {
+            bail!("{}", resp.error.as_deref().unwrap_or("未知错误"));
+        }
 
-    if !resp.ok {
-        bail!("{}", resp.error.as_deref().unwrap_or("未知错误"));
-    }
-
-    Ok(resp)
+        Ok(resp)
+    })
 }

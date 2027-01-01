@@ -1,6 +1,6 @@
 {
   "name": "@jackwener/wx-cli-darwin-x64",
-  "version": "0.6.3",
+  "version": "0.8.1",
   "description": "wx-cli binary for macOS x64",
   "os": [
     "darwin"
@@ -14,5 +14,10 @@
   "license": "Apache-2.0",
   "publishConfig": {
     "access": "public"
-  }
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jackwener/wx-cli-again"
+  },
+  "homepage": "https://github.com/jackwener/wx-cli-again#readme"
 }

@@ -9,6 +9,176 @@ mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
 
+#[cfg(unix)]
+#[allow(dead_code)]
+pub(crate) mod private_temp {
+    use anyhow::{bail, Context, Result};
+    use std::fs::{DirBuilder, OpenOptions};
+    use std::io::{Read, Write};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::path::{Path, PathBuf};
+
+    /// 在共享临时目录中安全创建的私有随机目录（mode 0700，退出自动清理）。
+    /// 防护 CWE-377 / CWE-59：禁止预测性路径名、禁止复用已有目录、禁止跟随符号链接。
+    pub(crate) struct PrivateTempDir {
+        path: PathBuf,
+    }
+
+    impl PrivateTempDir {
+        pub(crate) fn create(prefix: &str) -> Result<Self> {
+            Self::create_in(&std::env::temp_dir(), prefix)
+        }
+
+        pub(crate) fn create_in(base: &Path, prefix: &str) -> Result<Self> {
+            let mut last_err = None;
+            for _ in 0..16 {
+                let token = random_hex_16()?;
+                let dir = base.join(format!("{prefix}-{token}"));
+                let mut builder = DirBuilder::new();
+                builder.mode(0o700);
+                match builder.create(&dir) {
+                    Ok(()) => {
+                        if let Err(e) = verify_private_dir(&dir) {
+                            let _ = std::fs::remove_dir_all(&dir);
+                            return Err(e);
+                        }
+                        return Ok(Self { path: dir });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        last_err = Some(e);
+                        continue;
+                    }
+                    Err(e) => {
+                        return Err(e).with_context(|| {
+                            format!("创建私有临时目录失败: {}", dir.display())
+                        });
+                    }
+                }
+            }
+            bail!(
+                "多次尝试创建随机私有临时目录均冲突: {:?}",
+                last_err
+            )
+        }
+
+        pub(crate) fn path(&self) -> &Path {
+            &self.path
+        }
+
+        /// 二次校验目录仍为当前有效用户拥有且权限严格为 0700（非符号链接）。
+        pub(crate) fn verify(&self) -> Result<()> {
+            verify_private_dir(&self.path)
+        }
+
+        /// 以 O_CREAT | O_EXCL + 0600 原子创建新文件并写入内容，拒绝已有文件或符号链接。
+        pub(crate) fn create_exclusive_file(&self, name: &str, contents: &[u8]) -> Result<PathBuf> {
+            if name.is_empty()
+                || name.contains('/')
+                || name.contains('\\')
+                || name == "."
+                || name == ".."
+            {
+                bail!("非法临时文件名: {name}");
+            }
+            self.verify()?;
+            let file_path = self.path.join(name);
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&file_path)
+                .with_context(|| format!("独占创建临时文件失败: {}", file_path.display()))?;
+            f.write_all(contents)
+                .with_context(|| format!("写入临时文件失败: {}", file_path.display()))?;
+            f.flush()?;
+            Ok(file_path)
+        }
+    }
+
+    impl Drop for PrivateTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    pub(crate) fn verify_private_dir(dir: &Path) -> Result<()> {
+        let meta = std::fs::symlink_metadata(dir)
+            .with_context(|| format!("读取临时目录元数据失败: {}", dir.display()))?;
+        if !meta.file_type().is_dir() {
+            bail!("临时目录不是普通目录（疑似符号链接替换）: {}", dir.display());
+        }
+        let expected_uid = unsafe { libc::geteuid() };
+        if meta.uid() != expected_uid {
+            bail!(
+                "临时目录属主异常（期望 uid={}，实际 uid={}）: {}",
+                expected_uid,
+                meta.uid(),
+                dir.display()
+            );
+        }
+        let mode = meta.permissions().mode() & 0o777;
+        if mode != 0o700 {
+            bail!(
+                "临时目录权限异常（期望 0700，实际 {:04o}）: {}",
+                mode,
+                dir.display()
+            );
+        }
+        Ok(())
+    }
+
+    fn random_hex_16() -> Result<String> {
+        let mut buf = [0u8; 16];
+        let mut f = std::fs::File::open("/dev/urandom")
+            .context("打开 /dev/urandom 失败，无法生成随机临时目录名")?;
+        f.read_exact(&mut buf)
+            .context("读取 /dev/urandom 失败")?;
+        let mut s = String::with_capacity(32);
+        for b in buf {
+            s.push_str(&format!("{b:02x}"));
+        }
+        Ok(s)
+    }
+}
+
+/// 返回当前正在运行的微信主进程 PID 列表。
+///
+/// - Windows：微信 4.x 主进程名为 `Weixin.exe`（4.0 以前为 `WeChat.exe`），两者都认；
+/// - macOS：进程名为 `WeChat`（或 `Weixin`）；
+/// - Linux：遍历 `/proc/*/comm` 匹配 `wechat` / `weixin`。
+pub fn find_wechat_pids() -> Vec<u32> {
+    #[cfg(target_os = "windows")]
+    {
+        return windows::find_wechat_pids();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        return linux::find_wechat_pids();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut pids = Vec::new();
+        for name in ["WeChat", "Weixin"] {
+            if let Ok(out) = std::process::Command::new("pgrep").args(["-x", name]).output() {
+                if out.status.success() {
+                    for line in String::from_utf8_lossy(&out.stdout).lines() {
+                        if let Ok(pid) = line.trim().parse::<u32>() {
+                            if !pids.contains(&pid) {
+                                pids.push(pid);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pids
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        Vec::new()
+    }
+}
+
 /// 扫描到的一条密钥记录
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KeyEntry {
@@ -36,6 +206,7 @@ pub struct ScanOptions<'a> {
     /// 内存扫描未配齐时是否自动进入 hook
     pub auto_hook: bool,
     /// 已有仍有效的密钥（避免已配齐时仍进入 hook）
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub known: &'a [KeyEntry],
 }
 
@@ -297,6 +468,7 @@ pub fn decode_key_hex_pub(value: &str) -> Option<[u8; 32]> {
 }
 
 /// 把 16 字节 salt 的 hex 解码为原始字节。
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 pub(crate) fn decode_salt_hex(value: &str) -> Option<[u8; 16]> {
     if value.len() != 32 {
         return None;
@@ -342,11 +514,57 @@ pub(crate) fn is_writable_readable_page(protect: u32) -> bool {
     )
 }
 
+/// 判断 Windows 页面保护是否可读。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn is_readable_page(protect: u32) -> bool {
+    const WIN_PAGE_READONLY: u32 = 0x02;
+    const WIN_PAGE_EXECUTE_READ: u32 = 0x20;
+    let base = protect & !(WIN_PAGE_GUARD | WIN_PAGE_NOCACHE | WIN_PAGE_WRITECOMBINE);
+    base == WIN_PAGE_READONLY
+        || base == WIN_PAGE_EXECUTE_READ
+        || is_writable_readable_page(protect)
+}
+
 /// `x'<64hex_key><32hex_salt>'` 模式的最大字节长度（含前后引号）。
 pub(crate) const MAX_PATTERN_BYTES: usize = 99; // x' + 96 hex + '
 const HEX_PATTERN_LEN: usize = 96; // 64(key) + 32(salt)
 
-/// 在缓冲区中搜索 WCDB 缓存的 `x'<key><salt>'` 字符串模式。
+/// 微信 4.1+（Linux 4.1.x / macOS 4.2.x 等）在 `WCDB.Config.Cipher` 中对 99 字节
+/// `x'<64hex_key><32hex_salt>'` 字面量使用的固定 32 字节循环 XOR 掩码。
+const WCDB_CIPHER_XOR_MASK: [u8; 32] = [
+    0xd2, 0xc7, 0x44, 0x24, 0x58, 0x02, 0x00, 0x00,
+    0x00, 0x48, 0x89, 0x44, 0x24, 0x50, 0x48, 0x8b,
+    0x45, 0x00, 0x48, 0x84, 0x4c, 0x24, 0x48, 0x48,
+    0x89, 0x44, 0x25, 0x40, 0x48, 0x58, 0x4c, 0x24,
+];
+const XOR_PREFIX_0: u8 = b'x' ^ WCDB_CIPHER_XOR_MASK[0];
+const XOR_PREFIX_1: u8 = b'\'' ^ WCDB_CIPHER_XOR_MASK[1];
+const XOR_SUFFIX: u8 = b'\'' ^ WCDB_CIPHER_XOR_MASK[(MAX_PATTERN_BYTES - 1) % 32];
+
+fn decode_xhex_pattern(window: &[u8], mask: Option<&[u8; 32]>) -> Option<(String, String)> {
+    debug_assert_eq!(window.len(), MAX_PATTERN_BYTES);
+    let mut lower_hex = [0u8; HEX_PATTERN_LEN];
+    for (j, out) in lower_hex.iter_mut().enumerate() {
+        let m = mask.map_or(0, |k| k[(2 + j) % k.len()]);
+        let ch = window[2 + j] ^ m;
+        if !ch.is_ascii_hexdigit() {
+            return None;
+        }
+        *out = ch.to_ascii_lowercase();
+    }
+
+    let key_hex = String::from_utf8_lossy(&lower_hex[..64]).into_owned();
+    let salt_hex = String::from_utf8_lossy(&lower_hex[64..96]).into_owned();
+    Some((key_hex, salt_hex))
+}
+
+fn push_unique_key_pattern(results: &mut Vec<(String, String)>, (key_hex, salt_hex): (String, String)) {
+    if !results.iter().any(|(k, s)| k == &key_hex && s == &salt_hex) {
+        results.push((key_hex, salt_hex));
+    }
+}
+
+/// 在缓冲区中搜索 WCDB 缓存的 `x'<key><salt>'` 字符串模式（兼容明文及 4.1+ XOR 混淆）。
 pub(crate) fn scan_key_patterns(buf: &[u8], results: &mut Vec<(String, String)>) {
     let total = MAX_PATTERN_BYTES;
     if buf.len() < total {
@@ -355,32 +573,24 @@ pub(crate) fn scan_key_patterns(buf: &[u8], results: &mut Vec<(String, String)>)
 
     let mut i = 0;
     while i + total <= buf.len() {
-        if buf[i] != b'x' || buf[i + 1] != b'\'' {
-            i += 1;
-            continue;
-        }
+        let end = i + total;
+        let matched = if buf[i] == b'x' && buf[i + 1] == b'\'' && buf[end - 1] == b'\'' {
+            decode_xhex_pattern(&buf[i..end], None)
+        } else if buf[i] == XOR_PREFIX_0
+            && buf[i + 1] == XOR_PREFIX_1
+            && buf[end - 1] == XOR_SUFFIX
+        {
+            decode_xhex_pattern(&buf[i..end], Some(&WCDB_CIPHER_XOR_MASK))
+        } else {
+            None
+        };
 
-        let hex_start = i + 2;
-        let all_hex = buf[hex_start..hex_start + HEX_PATTERN_LEN]
-            .iter()
-            .all(|&c| c.is_ascii_hexdigit());
-        if !all_hex {
+        if let Some(pair) = matched {
+            push_unique_key_pattern(results, pair);
+            i += total;
+        } else {
             i += 1;
-            continue;
         }
-        if buf[hex_start + HEX_PATTERN_LEN] != b'\'' {
-            i += 1;
-            continue;
-        }
-
-        let key_hex = String::from_utf8_lossy(&buf[hex_start..hex_start + 64]).to_lowercase();
-        let salt_hex =
-            String::from_utf8_lossy(&buf[hex_start + 64..hex_start + 96]).to_lowercase();
-        let is_dup = results.iter().any(|(k, s)| k == &key_hex && s == &salt_hex);
-        if !is_dup {
-            results.push((key_hex, salt_hex));
-        }
-        i += total;
     }
 }
 
@@ -388,6 +598,7 @@ pub(crate) fn scan_key_patterns(buf: &[u8], results: &mut Vec<(String, String)>)
 ///
 /// 微信 4.x 每个 DB 使用独立 AES-256 key；密钥材料常以「key || salt」或
 /// 「salt || key」形式出现在堆上（不一定是 `x'<hex>'` 字符串）。
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 pub(crate) fn collect_salt_adjacent_keys(
     buf: &[u8],
     salts: &[[u8; 16]],
@@ -397,16 +608,71 @@ pub(crate) fn collect_salt_adjacent_keys(
     if salts.is_empty() || buf.len() < 48 {
         return;
     }
-    // 关键偏移：key 紧邻 salt，以及常见的 8/16 字节对齐填充
-    const BEFORE: [usize; 3] = [32, 40, 48];
-    const AFTER: [usize; 3] = [0, 8, 16];
+    SaltMatcher::new(salts).scan(buf, out_keys, seen);
+}
 
-    for salt in salts {
-        let mut start = 0usize;
-        while start + 16 <= buf.len() {
-            // 简单 memmem：找 salt
-            if let Some(rel) = find_slice(&buf[start..], salt) {
-                let i = start + rel;
+/// 单遍 2-byte 前缀位图索引：一次扫描定位所有与已知 DB salt 相邻的候选密钥，
+/// 避免「salt 数量 × 缓冲区大小」的逐 salt 全缓冲滑窗扫描。
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+struct SaltMatcher {
+    bitset: [u64; 1024], // 8 KB：65536 个 2-byte 前缀的 bitset（常驻 L1）
+    salts: Vec<(u16, [u8; 16])>, // 按 2-byte 前缀排序并去重，用于命中后的精确比对
+}
+
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+impl SaltMatcher {
+    fn new(raw_salts: &[[u8; 16]]) -> Self {
+        let mut bitset = [0u64; 1024];
+        let mut salts: Vec<(u16, [u8; 16])> = raw_salts
+            .iter()
+            .map(|&s| {
+                let prefix = u16::from_ne_bytes([s[0], s[1]]);
+                bitset[(prefix >> 6) as usize] |= 1u64 << (prefix & 63);
+                (prefix, s)
+            })
+            .collect();
+        salts.sort_unstable();
+        salts.dedup();
+        Self { bitset, salts }
+    }
+
+    fn scan(
+        &self,
+        buf: &[u8],
+        out_keys: &mut Vec<String>,
+        seen: &mut std::collections::HashSet<String>,
+    ) {
+        if self.salts.is_empty() || buf.len() < 48 {
+            return;
+        }
+        let end = buf.len() - 16;
+        for i in 0..=end {
+            let prefix = u16::from_ne_bytes([buf[i], buf[i + 1]]);
+            if (self.bitset[(prefix >> 6) as usize] & (1u64 << (prefix & 63))) != 0 {
+                self.check_salt_at(buf, i, prefix, out_keys, seen);
+            }
+        }
+    }
+
+    /// 只有 2-byte 前缀命中（概率约 N_salts / 65536）时才进入完整 16-byte salt 比对。
+    #[cold]
+    #[inline(never)]
+    fn check_salt_at(
+        &self,
+        buf: &[u8],
+        i: usize,
+        prefix: u16,
+        out_keys: &mut Vec<String>,
+        seen: &mut std::collections::HashSet<String>,
+    ) {
+        // 关键偏移：key 紧邻 salt，以及常见的 8/16 字节对齐填充
+        const BEFORE: [usize; 3] = [32, 40, 48];
+        const AFTER: [usize; 3] = [0, 8, 16];
+
+        let slice = &buf[i..i + 16];
+        let mut idx = self.salts.partition_point(|(p, _)| *p < prefix);
+        while idx < self.salts.len() && self.salts[idx].0 == prefix {
+            if self.salts[idx].1 == slice {
                 for off in BEFORE {
                     if i >= off {
                         push_raw_key(&buf[i - off..i - off + 32], out_keys, seen);
@@ -418,20 +684,15 @@ pub(crate) fn collect_salt_adjacent_keys(
                         push_raw_key(&buf[kstart..kstart + 32], out_keys, seen);
                     }
                 }
-                start = i + 1;
-            } else {
-                break;
+                // 相同 16 字节 salt 已去重，不可能再匹配第二个不同 salt
+                return;
             }
+            idx += 1;
         }
     }
 }
 
-fn find_slice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
-}
-
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 fn push_raw_key(
     key: &[u8],
     out_keys: &mut Vec<String>,
@@ -760,6 +1021,73 @@ mod tests {
         assert_eq!(results[0].1, salt);
     }
 
+    fn xor_encode_pattern(pattern: &[u8]) -> Vec<u8> {
+        pattern
+            .iter()
+            .enumerate()
+            .map(|(i, b)| b ^ WCDB_CIPHER_XOR_MASK[i % WCDB_CIPHER_XOR_MASK.len()])
+            .collect()
+    }
+
+    #[test]
+    fn scan_key_patterns_finds_xor_obfuscated_xhex() {
+        let key = "0123456789abcdef".repeat(4);
+        let salt = "fedcba9876543210".repeat(2);
+        let plain = format!("x'{key}{salt}'");
+        let mut buf = vec![0x7au8; 17];
+        buf.extend(xor_encode_pattern(plain.as_bytes()));
+        buf.extend_from_slice(&[0xffu8; 19]);
+        let mut results = Vec::new();
+        scan_key_patterns(&buf, &mut results);
+        assert_eq!(results, vec![(key, salt)]);
+    }
+
+    #[test]
+    fn scan_key_patterns_xor_normalizes_uppercase_and_dedups_with_plaintext() {
+        let key = "a1b2c3d4e5f60718".repeat(4);
+        let salt = "89abcdef01234567".repeat(2);
+        let upper_plain = format!("x'{}{}'", key.to_ascii_uppercase(), salt.to_ascii_uppercase());
+        let mut buf = xor_encode_pattern(upper_plain.as_bytes());
+        buf.extend_from_slice(b"sep");
+        buf.extend(format!("x'{key}{salt}'").into_bytes());
+        let mut results = Vec::new();
+        scan_key_patterns(&buf, &mut results);
+        assert_eq!(results, vec![(key, salt)]);
+    }
+
+    #[test]
+    fn scan_key_patterns_xor_rejects_invalid_hex_and_suffix() {
+        let key = "ab".repeat(32);
+        let salt = "cd".repeat(16);
+        let valid = format!("x'{key}{salt}'");
+
+        let mut bad_hex = valid.as_bytes().to_vec();
+        bad_hex[10] = b'g';
+        let mut results = Vec::new();
+        scan_key_patterns(&xor_encode_pattern(&bad_hex), &mut results);
+        assert!(results.is_empty());
+
+        let mut bad_suffix = valid.into_bytes();
+        bad_suffix[MAX_PATTERN_BYTES - 1] = b'"';
+        let mut results = Vec::new();
+        scan_key_patterns(&xor_encode_pattern(&bad_suffix), &mut results);
+        assert!(results.is_empty());
+    }
+
+    #[test]
+    fn scan_key_patterns_finds_mixed_plaintext_and_xor() {
+        let key1 = "11".repeat(32);
+        let salt1 = "22".repeat(16);
+        let key2 = "33".repeat(32);
+        let salt2 = "44".repeat(16);
+        let mut buf = format!("x'{key1}{salt1}'").into_bytes();
+        buf.extend_from_slice(&[0x00u8; 13]);
+        buf.extend(xor_encode_pattern(format!("x'{key2}{salt2}'").as_bytes()));
+        let mut results = Vec::new();
+        scan_key_patterns(&buf, &mut results);
+        assert_eq!(results, vec![(key1, salt1), (key2, salt2)]);
+    }
+
     #[test]
     fn salt_adjacent_picks_key_before_salt() {
         let salt = [0x11u8; 16];
@@ -775,5 +1103,156 @@ mod tests {
         collect_salt_adjacent_keys(&buf, &[salt], &mut out, &mut seen);
         let expect = key.iter().map(|b| format!("{:02x}", b)).collect::<String>();
         assert!(out.iter().any(|h| h == &expect), "got {out:?}");
+    }
+
+    /// 朴素逐 salt 滑窗参考实现（与优化前的 collect_salt_adjacent_keys 行为一致），用于对拍。
+    fn reference_salt_adjacent(
+        buf: &[u8],
+        salts: &[[u8; 16]],
+        out_keys: &mut Vec<String>,
+        seen: &mut std::collections::HashSet<String>,
+    ) {
+        if salts.is_empty() || buf.len() < 48 {
+            return;
+        }
+        const BEFORE: [usize; 3] = [32, 40, 48];
+        const AFTER: [usize; 3] = [0, 8, 16];
+        for salt in salts {
+            for i in 0..=(buf.len() - 16) {
+                if &buf[i..i + 16] != salt {
+                    continue;
+                }
+                for off in BEFORE {
+                    if i >= off {
+                        push_raw_key(&buf[i - off..i - off + 32], out_keys, seen);
+                    }
+                }
+                for off in AFTER {
+                    let kstart = i + 16 + off;
+                    if kstart + 32 <= buf.len() {
+                        push_raw_key(&buf[kstart..kstart + 32], out_keys, seen);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn salt_adjacent_matches_naive_reference_across_offsets_and_prefix_collisions() {
+        // 多个 salt 共享同一个 2-byte 前缀，另含重复 salt，验证位图假阳性 + 前缀碰撞桶都正确处理
+        let s1_arr = [0x12u8, 0x34];
+        let mut salt_a = [0u8; 16];
+        salt_a[..2].copy_from_slice(&s1_arr);
+        let mut salt_b = [0u8; 16];
+        salt_b[..2].copy_from_slice(&s1_arr);
+        salt_b[15] = 0xff;
+        let salt_c = [0xabu8; 16];
+        let salts = vec![salt_a, salt_b, salt_c, salt_a]; // 含重复 salt
+
+        // 固定种子伪随机填充，避免纯零/纯重复字节被低熵过滤影响边界断言
+        let mut state: u64 = 0x9e3779b97f4a7c15;
+        let mut buf = vec![0u8; 8192];
+        for b in &mut buf {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *b = (state >> 33) as u8;
+        }
+
+        // 覆盖：紧邻前/后、8/16 字节对齐偏移、非对齐位置、头部不足 BEFORE、尾部截断 AFTER
+        let positions = [0usize, 1, 7, 16, 31, 32, 40, 48, 100, 500, 8096, 8144, 8150];
+        for (k, &pos) in positions.iter().enumerate() {
+            let salt = [&salt_a, &salt_b, &salt_c][k % 3];
+            if pos + 16 <= buf.len() {
+                buf[pos..pos + 16].copy_from_slice(salt);
+            }
+        }
+
+        let mut expected = Vec::new();
+        reference_salt_adjacent(&buf, &salts, &mut expected, &mut std::collections::HashSet::new());
+        let mut got = Vec::new();
+        collect_salt_adjacent_keys(&buf, &salts, &mut got, &mut std::collections::HashSet::new());
+
+        let expected_set: std::collections::HashSet<_> = expected.iter().collect();
+        let got_set: std::collections::HashSet<_> = got.iter().collect();
+        assert!(!expected_set.is_empty(), "reference should find candidates");
+        assert_eq!(got_set, expected_set, "salt matcher must match naive scan exactly");
+        assert_eq!(got.len(), got_set.len(), "output keys must be deduplicated");
+    }
+
+    #[test]
+    fn salt_adjacent_respects_preexisting_seen_and_empty_inputs() {
+        let salt = [0x5au8; 16];
+        let mut key = [0x3cu8; 32];
+        for (i, b) in key.iter_mut().enumerate() {
+            *b ^= i as u8;
+        }
+        let mut buf = key.to_vec();
+        buf.extend_from_slice(&salt);
+
+        let key_hex: String = key.iter().map(|b| format!("{:02x}", b)).collect();
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(key_hex.clone());
+        let mut out = Vec::new();
+        collect_salt_adjacent_keys(&buf, &[salt], &mut out, &mut seen);
+        assert!(!out.contains(&key_hex), "already-seen key must not be re-emitted");
+
+        // 空 salts、短缓冲区（< 48 字节）均安全返回空结果
+        for (b, s) in [
+            (&buf[..], &[][..]),
+            (&[0u8; 47][..], &[[0x11u8; 16]][..]),
+            (&[][..], &[[0x11u8; 16]][..]),
+        ] {
+            let mut o = Vec::new();
+            collect_salt_adjacent_keys(b, s, &mut o, &mut std::collections::HashSet::new());
+            assert!(o.is_empty());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_temp_dir_creates_0700_exclusive_0600_files_and_cleans_up() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let path_copy: std::path::PathBuf;
+        {
+            let tmp = super::private_temp::PrivateTempDir::create("wx-hook-test")
+                .expect("create private temp dir");
+            path_copy = tmp.path().to_path_buf();
+            let name = path_copy.file_name().unwrap().to_str().unwrap();
+            assert!(name.starts_with("wx-hook-test-"));
+            assert_eq!(name.len(), "wx-hook-test-".len() + 32);
+            tmp.verify().expect("dir must verify cleanly");
+
+            let f = tmp
+                .create_exclusive_file("wx_hook.py", b"print('ok')\n")
+                .expect("create exclusive file");
+            let mode = std::fs::symlink_metadata(&f).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+
+            // Re-creating the same file must fail (O_CREAT | O_EXCL)
+            assert!(tmp.create_exclusive_file("wx_hook.py", b"evil").is_err());
+
+            // Pre-planted symlink must be rejected
+            let target = path_copy.join("victim.txt");
+            std::fs::write(&target, b"original").unwrap();
+            let link = path_copy.join("keys.txt");
+            symlink(&target, &link).unwrap();
+            assert!(tmp.create_exclusive_file("keys.txt", b"overwrite").is_err());
+            assert_eq!(std::fs::read(&target).unwrap(), b"original");
+
+            // Symlinked directory must fail verification
+            let link_dir = path_copy.join("symlink_dir");
+            symlink(&path_copy, &link_dir).unwrap();
+            assert!(super::private_temp::verify_private_dir(&link_dir).is_err());
+
+            // Loose permissions must fail verification
+            let loose = path_copy.join("loose_dir");
+            std::fs::create_dir(&loose).unwrap();
+            std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(super::private_temp::verify_private_dir(&loose).is_err());
+        }
+        assert!(
+            !path_copy.exists(),
+            "PrivateTempDir must remove itself on drop"
+        );
     }
 }

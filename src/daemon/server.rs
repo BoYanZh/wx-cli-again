@@ -8,15 +8,20 @@ use crate::ipc::{Request, Response};
 
 /// 启动 IPC server（Unix socket / Windows named pipe）
 pub async fn serve(db: Arc<DbCache>, names: Arc<tokio::sync::RwLock<Arc<Names>>>) -> Result<()> {
+    let shutdown = Arc::new(tokio::sync::Notify::new());
     #[cfg(unix)]
-    serve_unix(db, names).await?;
+    serve_unix(db, names, shutdown).await?;
     #[cfg(windows)]
-    serve_windows(db, names).await?;
+    serve_windows(db, names, shutdown).await?;
     Ok(())
 }
 
 #[cfg(unix)]
-async fn serve_unix(db: Arc<DbCache>, names: Arc<tokio::sync::RwLock<Arc<Names>>>) -> Result<()> {
+async fn serve_unix(
+    db: Arc<DbCache>,
+    names: Arc<tokio::sync::RwLock<Arc<Names>>>,
+    shutdown: Arc<tokio::sync::Notify>,
+) -> Result<()> {
     use tokio::net::UnixListener;
     let sock_path = crate::config::sock_path();
 
@@ -36,16 +41,26 @@ async fn serve_unix(db: Arc<DbCache>, names: Arc<tokio::sync::RwLock<Arc<Names>>
     eprintln!("[server] 监听 {}", sock_path.display());
 
     loop {
-        let (stream, _) = listener.accept().await?;
-        let db2 = Arc::clone(&db);
-        let names2 = Arc::clone(&names);
-
-        tokio::spawn(async move {
-            if let Err(e) = handle_connection_unix(stream, db2, names2).await {
-                eprintln!("[server] 连接处理错误: {}", e);
+        tokio::select! {
+            _ = shutdown.notified() => {
+                eprintln!("[server] 收到 Shutdown 请求，准备优雅退出");
+                break;
             }
-        });
+            accepted = listener.accept() => {
+                let (stream, _) = accepted?;
+                let db2 = Arc::clone(&db);
+                let names2 = Arc::clone(&names);
+                let shutdown2 = Arc::clone(&shutdown);
+
+                tokio::spawn(async move {
+                    if let Err(e) = handle_connection_unix(stream, db2, names2, shutdown2).await {
+                        eprintln!("[server] 连接处理错误: {}", e);
+                    }
+                });
+            }
+        }
     }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -53,6 +68,7 @@ async fn handle_connection_unix(
     stream: tokio::net::UnixStream,
     db: Arc<DbCache>,
     names: Arc<tokio::sync::RwLock<Arc<Names>>>,
+    shutdown: Arc<tokio::sync::Notify>,
 ) -> Result<()> {
     let (reader, mut writer) = stream.into_split();
     let mut lines = BufReader::new(reader).lines();
@@ -72,8 +88,13 @@ async fn handle_connection_unix(
         }
     };
 
+    let is_shutdown = matches!(req, Request::Shutdown);
     let resp = dispatch(req, &db, &names).await;
     writer.write_all(resp.to_json_line()?.as_bytes()).await?;
+    let _ = writer.flush().await;
+    if is_shutdown {
+        shutdown.notify_waiters();
+    }
     Ok(())
 }
 
@@ -81,28 +102,38 @@ async fn handle_connection_unix(
 async fn serve_windows(
     db: Arc<DbCache>,
     names: Arc<tokio::sync::RwLock<Arc<Names>>>,
+    shutdown: Arc<tokio::sync::Notify>,
 ) -> Result<()> {
     use interprocess::local_socket::{tokio::prelude::*, GenericNamespaced, ListenerOptions};
 
-    // interprocess 的 GenericNamespaced 在 Windows 上会自动拼接 `\\.\pipe\` 前缀，
-    // 这里必须传相对名；client 端用 `\\.\pipe\wx-cli-daemon` 直接打开可以对上
-    let name = "wx-cli-daemon".to_ns_name::<GenericNamespaced>()?;
+    let pipe_name = crate::config::windows_pipe_name();
+    let name = pipe_name.as_str().to_ns_name::<GenericNamespaced>()?;
     let opts = ListenerOptions::new().name(name);
     let listener = opts.create_tokio()?;
 
-    eprintln!("[server] 监听 \\\\.\\pipe\\wx-cli-daemon");
+    eprintln!("[server] 监听 \\\\.\\pipe\\{}", pipe_name);
 
     loop {
-        let conn = listener.accept().await?;
-        let db2 = Arc::clone(&db);
-        let names2 = Arc::clone(&names);
-
-        tokio::spawn(async move {
-            if let Err(e) = handle_connection_windows(conn, db2, names2).await {
-                eprintln!("[server] 连接处理错误: {}", e);
+        tokio::select! {
+            _ = shutdown.notified() => {
+                eprintln!("[server] 收到 Shutdown 请求，准备优雅退出");
+                break;
             }
-        });
+            accepted = listener.accept() => {
+                let conn = accepted?;
+                let db2 = Arc::clone(&db);
+                let names2 = Arc::clone(&names);
+                let shutdown2 = Arc::clone(&shutdown);
+
+                tokio::spawn(async move {
+                    if let Err(e) = handle_connection_windows(conn, db2, names2, shutdown2).await {
+                        eprintln!("[server] 连接处理错误: {}", e);
+                    }
+                });
+            }
+        }
     }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -110,6 +141,7 @@ async fn handle_connection_windows(
     conn: interprocess::local_socket::tokio::Stream,
     db: Arc<DbCache>,
     names: Arc<tokio::sync::RwLock<Arc<Names>>>,
+    shutdown: Arc<tokio::sync::Notify>,
 ) -> Result<()> {
     let (reader, mut writer) = tokio::io::split(conn);
     let mut lines = BufReader::new(reader).lines();
@@ -128,25 +160,27 @@ async fn handle_connection_windows(
         }
     };
 
+    let is_shutdown = matches!(req, Request::Shutdown);
     let resp = dispatch(req, &db, &names).await;
     writer.write_all(resp.to_json_line()?.as_bytes()).await?;
+    let _ = writer.flush().await;
+    if is_shutdown {
+        shutdown.notify_waiters();
+    }
     Ok(())
 }
 
-/// 获取最新 `Names`：若 `contact/contact.db`（或其 WAL）的 mtime 发生变化则自动刷新，
-/// 并保留 `msg_db_keys` / `biz_msg_db_keys`。未变更时只做两次 stat + O(1) `Arc::clone`。
+const CONTACT_REL: &str = "contact/contact.db";
+
+/// 检测 `contact.db` / `-wal` mtime 变更，如有变化则自动刷新联系人缓存。
 async fn current_names(
     db: &DbCache,
     names: &tokio::sync::RwLock<Arc<Names>>,
 ) -> Arc<Names> {
-    const CONTACT_REL: &str = "contact/contact.db";
     let current = {
         let guard = names.read().await;
         Arc::clone(&*guard)
     };
-    if db.key_hex(CONTACT_REL).is_none() {
-        return current;
-    }
     let live_sig = db.source_mtime_sig(CONTACT_REL);
     if live_sig == (0, 0) || live_sig == current.contact_mtime_sig {
         return current;
@@ -180,7 +214,19 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
     use crate::ipc::Request::*;
 
     if matches!(req, Ping) {
-        return Response::ok(serde_json::json!({ "pong": true }));
+        let contacts = names.read().await.map.len();
+        return Response::ok(serde_json::json!({
+            "pong": true,
+            "pid": std::process::id(),
+            "version": env!("CARGO_PKG_VERSION"),
+            "contacts": contacts,
+        }));
+    }
+    if matches!(req, Shutdown) {
+        return Response::ok(serde_json::json!({
+            "stopping": true,
+            "pid": std::process::id(),
+        }));
     }
     if matches!(req, ReloadConfig) {
         return match reload_config(db, names).await {
@@ -192,13 +238,22 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
     let names_arc = current_names(db, names).await;
 
     match req {
-        Ping | ReloadConfig => unreachable!(),
+        Ping | Shutdown | ReloadConfig => unreachable!(),
         Sessions {
             limit,
             drafts_only,
             with_meta,
             debug_source,
-        } => match query::q_sessions(db, &names_arc, limit, drafts_only, with_meta, debug_source).await {
+        } => match query::q_sessions_with_options(
+            db,
+            &names_arc,
+            limit,
+            drafts_only,
+            with_meta,
+            debug_source,
+        )
+        .await
+        {
             Ok(v) => Response::ok(v),
             Err(e) => Response::err(e.to_string()),
         },
@@ -262,8 +317,146 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
                 Err(e) => Response::err(e.to_string()),
             }
         }
-        Contacts { query, limit, all } => {
-            match query::q_contacts(&names_arc, query.as_deref(), limit, all).await {
+        Contacts {
+            query,
+            label,
+            limit,
+            all,
+        } => match super::query_ext::q_contacts_filtered(
+            db,
+            &names_arc,
+            query.as_deref(),
+            label.as_deref(),
+            limit,
+            all,
+        )
+        .await
+        {
+            Ok(v) => Response::ok(v),
+            Err(e) => Response::err(e.to_string()),
+        },
+        Labels => match super::query_ext::q_labels(db, &names_arc).await {
+            Ok(v) => Response::ok(v),
+            Err(e) => Response::err(e.to_string()),
+        },
+        CommonGroups { chats, intro_for } => {
+            match super::query_ext::q_common_groups(db, &names_arc, chats, intro_for).await {
+                Ok(v) => Response::ok(v),
+                Err(e) => Response::err(e.to_string()),
+            }
+        }
+        Announcements { chat, limit } => {
+            match super::query_ext::q_announcements(db, &names_arc, chat, limit).await {
+                Ok(v) => Response::ok(v),
+                Err(e) => Response::err(e.to_string()),
+            }
+        }
+        Context {
+            chat,
+            local_id,
+            timestamp,
+            before,
+            after,
+        } => {
+            match super::query_ext::q_context(
+                db, &names_arc, &chat, local_id, timestamp, before, after,
+            )
+            .await
+            {
+                Ok(v) => Response::ok(v),
+                Err(e) => Response::err(e.to_string()),
+            }
+        }
+        Record {
+            chat,
+            local_id,
+            list,
+            limit,
+        } => match super::query_ext::q_record(db, &names_arc, &chat, local_id, list, limit).await {
+            Ok(v) => Response::ok(v),
+            Err(e) => Response::err(e.to_string()),
+        },
+        Revoked {
+            chat,
+            since,
+            until,
+            limit,
+        } => match super::query_ext::q_revoked(db, &names_arc, chat, since, until, limit).await {
+            Ok(v) => Response::ok(v),
+            Err(e) => Response::err(e.to_string()),
+        },
+        Calls {
+            chat,
+            missed_only,
+            since,
+            until,
+            limit,
+        } => {
+            match super::query_ext::q_calls(
+                db,
+                &names_arc,
+                chat,
+                missed_only,
+                since,
+                until,
+                limit,
+            )
+            .await
+            {
+                Ok(v) => Response::ok(v),
+                Err(e) => Response::err(e.to_string()),
+            }
+        }
+        Solitaires {
+            chat,
+            query,
+            since,
+            until,
+            limit,
+        } => {
+            match super::query_ext::q_solitaires(db, &names_arc, chat, query, since, until, limit)
+                .await
+            {
+                Ok(v) => Response::ok(v),
+                Err(e) => Response::err(e.to_string()),
+            }
+        }
+        FriendRequests {
+            direction,
+            query,
+            since,
+            until,
+            limit,
+        } => {
+            match super::query_ext::q_friend_requests(
+                db, &names_arc, direction, query, since, until, limit,
+            )
+            .await
+            {
+                Ok(v) => Response::ok(v),
+                Err(e) => Response::err(e.to_string()),
+            }
+        }
+        BatchHistory {
+            chats,
+            chat_types,
+            since,
+            until,
+            max_chats,
+            per_chat_limit,
+        } => {
+            match super::query_ext::q_batch_history(
+                db,
+                &names_arc,
+                chats,
+                chat_types,
+                since,
+                until,
+                max_chats,
+                per_chat_limit,
+            )
+            .await
+            {
                 Ok(v) => Response::ok(v),
                 Err(e) => Response::err(e.to_string()),
             }
@@ -430,20 +623,20 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
         Extract {
             attachment_id,
             output,
-            output_dir,
             overwrite,
-            raw,
-        } => match query::q_extract(
-            db,
-            &names_arc,
-            &attachment_id,
-            output.as_deref(),
-            output_dir.as_deref(),
+        } => match query::q_extract(db, &names_arc, &attachment_id, &output, overwrite).await {
+            Ok(v) => Response::ok(v),
+            Err(e) => Response::err(e.to_string()),
+        },
+        SnsMediaExtract {
+            tid,
+            index,
+            url,
+            key,
+            is_video,
+            output,
             overwrite,
-            raw,
-        )
-        .await
-        {
+        } => match query::q_sns_media_extract(db, tid, index, url, key, is_video, &output, overwrite).await {
             Ok(v) => Response::ok(v),
             Err(e) => Response::err(e.to_string()),
         },
@@ -455,41 +648,12 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
             Ok(v) => Response::ok(v),
             Err(e) => Response::err(e.to_string()),
         },
-        Emoticons { query, limit } => {
-            match query::q_emoticons(db, query.as_deref(), limit).await {
-                Ok(v) => Response::ok(v),
-                Err(e) => Response::err(e.to_string()),
-            }
-        }
-        Groups {
-            query,
-            with_announcement,
-            limit,
-        } => match query::q_groups(db, &names_arc, query.as_deref(), with_announcement, limit).await {
-            Ok(v) => Response::ok(v),
-            Err(e) => Response::err(e.to_string()),
-        },
         BizAccounts { query, limit } => {
             match query::q_biz_accounts(db, &names_arc, query.as_deref(), limit).await {
                 Ok(v) => Response::ok(v),
                 Err(e) => Response::err(e.to_string()),
             }
         }
-        Solitaires { chat, query, limit } => {
-            match query::q_solitaires(db, &names_arc, chat.as_deref(), query.as_deref(), limit).await {
-                Ok(v) => Response::ok(v),
-                Err(e) => Response::err(e.to_string()),
-            }
-        }
-        Payments {
-            chat,
-            since,
-            until,
-            limit,
-        } => match query::q_payments(db, &names_arc, chat.as_deref(), since, until, limit).await {
-            Ok(v) => Response::ok(v),
-            Err(e) => Response::err(e.to_string()),
-        },
     }
 }
 
@@ -539,162 +703,4 @@ async fn reload_config(
         "msg_shards": msg_db_keys.len(),
         "contacts": contact_count,
     }))
-}
-
-#[cfg(test)]
-mod contacts_tests {
-    use super::super::query::{self, Names};
-    use std::collections::HashSet;
-
-    fn fixture_names() -> Names {
-        let entries = [
-            ("wxid_alice", "Alice"),
-            ("wxid_bob", "Bob"),
-            ("wxid_cara", "Cara"),
-            ("filehelper", "File Helper"),
-            ("wxid_room@chatroom", "Room"),
-        ];
-        let mut names = Names::default();
-        names.map = entries
-            .iter()
-            .map(|(username, display)| (username.to_string(), display.to_string()))
-            .collect();
-        names.friend_usernames = ["wxid_alice", "wxid_bob", "filehelper", "wxid_room@chatroom"]
-            .into_iter()
-            .map(str::to_string)
-            .collect::<HashSet<_>>();
-        names
-    }
-
-    fn usernames(value: &serde_json::Value) -> Vec<&str> {
-        value["contacts"]
-            .as_array()
-            .expect("contacts array")
-            .iter()
-            .map(|contact| contact["username"].as_str().expect("username"))
-            .collect()
-    }
-
-    #[tokio::test]
-    async fn contacts_default_to_friends_and_all_includes_other_private_contacts() {
-        let names = fixture_names();
-
-        let friends = query::q_contacts(&names, None, usize::MAX, false)
-            .await
-            .unwrap();
-        assert_eq!(usernames(&friends).len(), 2);
-        assert!(usernames(&friends).contains(&"wxid_alice"));
-        assert!(usernames(&friends).contains(&"wxid_bob"));
-        assert!(!usernames(&friends).contains(&"filehelper"));
-        assert!(!usernames(&friends).contains(&"wxid_room@chatroom"));
-
-        let all = query::q_contacts(&names, None, usize::MAX, true)
-            .await
-            .unwrap();
-        assert_eq!(all["total"], 4);
-        assert!(usernames(&all).contains(&"wxid_cara"));
-        assert!(usernames(&all).contains(&"filehelper"));
-        assert!(!usernames(&all).contains(&"wxid_room@chatroom"));
-    }
-
-    #[tokio::test]
-    async fn contacts_query_and_limit_apply_to_the_selected_set() {
-        let names = fixture_names();
-
-        let friends = query::q_contacts(&names, Some("a"), usize::MAX, false)
-            .await
-            .unwrap();
-        assert_eq!(usernames(&friends), vec!["wxid_alice"]);
-
-        let all = query::q_contacts(&names, Some("a"), 1, true).await.unwrap();
-        assert_eq!(all["total"], 2);
-        assert_eq!(usernames(&all).len(), 1);
-        assert!(usernames(&all)[0] == "wxid_alice");
-    }
-
-    #[tokio::test]
-    async fn current_names_auto_refreshes_when_contact_db_changes_and_preserves_shards() {
-        use super::super::cache::{mtime_nanos, DbCache};
-        use rusqlite::Connection;
-        use std::collections::HashMap;
-        use std::sync::Arc;
-
-        let root = std::env::temp_dir().join(format!(
-            "wx_names_refresh_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        let db_dir = root.join("db_storage");
-        let cache_dir = root.join("cache");
-        let contact_src = db_dir.join("contact").join("contact.db");
-        std::fs::create_dir_all(contact_src.parent().unwrap()).unwrap();
-        std::fs::create_dir_all(&cache_dir).unwrap();
-        std::fs::write(&contact_src, b"fake encrypted contact db").unwrap();
-
-        let rel_key = "contact/contact.db";
-        let cached_hash = format!("{:x}", md5::compute(rel_key.as_bytes()));
-        let decrypted_path = cache_dir.join(format!("{}.db", cached_hash));
-        {
-            let conn = Connection::open(&decrypted_path).unwrap();
-            conn.execute_batch(
-                "CREATE TABLE contact (
-                    username TEXT, nick_name TEXT, remark TEXT, verify_flag INTEGER,
-                    flag INTEGER, delete_flag INTEGER, alias TEXT,
-                    quan_pin TEXT, remark_quan_pin TEXT,
-                    pin_yin_initial TEXT, remark_pin_yin_initial TEXT,
-                    encrypt_username TEXT, description TEXT
-                );
-                INSERT INTO contact VALUES (
-                    'wxid_new', '小新', '新备注', 0, 1, 0, 'new_alias',
-                    'XIAOXIN', 'XINBEIZHU', 'XX', 'XBZ',
-                    'v3_enc_sample@stranger', '测试描述'
-                );",
-            )
-            .unwrap();
-        }
-
-        let db_mt = mtime_nanos(&contact_src);
-        let mtime_file = cache_dir.join("_mtimes.json");
-        std::fs::write(
-            &mtime_file,
-            serde_json::to_string(&serde_json::json!({
-                rel_key: {
-                    "db_mt": db_mt,
-                    "wal_mt": 0u64,
-                    "path": decrypted_path.display().to_string(),
-                }
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        let mut all_keys = HashMap::new();
-        all_keys.insert(rel_key.to_string(), "11".repeat(32));
-        let db = DbCache::with_dirs(db_dir, cache_dir, mtime_file, all_keys)
-            .await
-            .unwrap();
-
-        // 初始 Names 的 mtime 签名为 (0, 0)，模拟 contact.db 在运行期发生了更新
-        let mut stale = Names::default();
-        stale.msg_db_keys = vec!["message/message_0.db".into()];
-        stale.biz_msg_db_keys = vec!["message/biz_message_0.db".into()];
-        let names_lock = tokio::sync::RwLock::new(Arc::new(stale));
-
-        let refreshed = super::current_names(&db, &names_lock).await;
-        assert_eq!(refreshed.display("wxid_new"), "新备注");
-        assert_eq!(refreshed.display("v3_enc_sample@stranger"), "新备注");
-        assert!(refreshed.friend_usernames.contains("wxid_new"));
-        assert_eq!(refreshed.contact_mtime_sig, (db_mt, 0));
-        assert_eq!(refreshed.msg_db_keys, vec!["message/message_0.db"]);
-        assert_eq!(refreshed.biz_msg_db_keys, vec!["message/biz_message_0.db"]);
-
-        // 再次调用走快路径，复用同一个 Arc
-        let second = super::current_names(&db, &names_lock).await;
-        assert!(Arc::ptr_eq(&refreshed, &second));
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
 }

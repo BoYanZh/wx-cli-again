@@ -7,6 +7,8 @@ use std::collections::HashMap;
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Request {
     Ping,
+    /// 优雅停止 daemon（不依赖 PID 文件）
+    Shutdown,
     Sessions {
         #[serde(default = "default_limit_20")]
         limit: usize,
@@ -58,12 +60,117 @@ pub enum Request {
         debug_source: bool,
     },
     Contacts {
-        #[serde(default)]
-        all: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         query: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
         #[serde(default = "default_limit_50")]
         limit: usize,
+        #[serde(default, skip_serializing_if = "is_false")]
+        all: bool,
+    },
+    /// 联系人标签列表
+    Labels,
+    /// 共同群聊与引荐人图谱
+    CommonGroups {
+        #[serde(default)]
+        chats: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        intro_for: Option<String>,
+    },
+    /// 群公告列表
+    Announcements {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chat: Option<String>,
+        #[serde(default = "default_limit_50")]
+        limit: usize,
+    },
+    /// 查看某条消息的前后上下文
+    Context {
+        chat: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        local_id: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timestamp: Option<i64>,
+        #[serde(default = "default_context_10")]
+        before: usize,
+        #[serde(default = "default_context_10")]
+        after: usize,
+    },
+    /// 列出或完整展开合并转发聊天记录合集（appmsg_type == 19）
+    Record {
+        chat: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        local_id: Option<i64>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        list: bool,
+        #[serde(default = "default_limit_20")]
+        limit: usize,
+    },
+    /// 撤回消息审计
+    Revoked {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chat: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<i64>,
+        #[serde(default = "default_limit_50")]
+        limit: usize,
+    },
+    /// 语音/视频通话记录（local_type == 50）
+    Calls {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chat: Option<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        missed_only: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<i64>,
+        #[serde(default = "default_limit_50")]
+        limit: usize,
+    },
+    /// 群接龙记录（solitaire/solitaire.db）
+    Solitaires {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chat: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<i64>,
+        #[serde(default = "default_limit_50")]
+        limit: usize,
+    },
+    /// 好友申请与验证记录（general/general.db FMessageTable）
+    FriendRequests {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        direction: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<i64>,
+        #[serde(default = "default_limit_50")]
+        limit: usize,
+    },
+    /// 批量拉取多会话消息（供群聊情报/关系分析/知识库等一次性读取）
+    BatchHistory {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chats: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chat_types: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<i64>,
+        #[serde(default = "default_limit_50")]
+        max_chats: usize,
+        #[serde(default = "default_limit_200")]
+        per_chat_limit: usize,
     },
     Unread {
         #[serde(default = "default_limit_20")]
@@ -189,18 +296,11 @@ pub enum Request {
     Extract {
         /// `Attachments` 返回的不透明 ID
         attachment_id: String,
-        /// 写入路径（省略时由 daemon 按 `<output_dir>/<md5>.<ext>` 默认命名）
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        output: Option<String>,
-        /// 未传 `output` 时用于存放默认命名文件的目录（通常是 CLI 当前工作目录）
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        output_dir: Option<String>,
+        /// 写入的绝对路径（daemon 直接写盘，不经 socket 传 binary）
+        output: String,
         /// 已存在时是否覆盖
         #[serde(default)]
         overwrite: bool,
-        /// 不转码，直接写入解密后的原始字节（例如保留微信私有 wxgf）
-        #[serde(default)]
-        raw: bool,
     },
     /// 跨会话时间线（按时间合并多 chat 消息）
     Timeline {
@@ -221,6 +321,22 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "is_false")]
         debug_source: bool,
     },
+    /// 下载并解密朋友圈媒体（图片或小视频）
+    SnsMediaExtract {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tid: Option<i64>,
+        #[serde(default)]
+        index: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        is_video: bool,
+        output: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        overwrite: bool,
+    },
     /// 联系人头像查询与批量导出（来自 head_image/head_image.db）
     Avatars {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -230,46 +346,10 @@ pub enum Request {
         #[serde(default = "default_limit_50")]
         limit: usize,
     },
-    /// 表情包与自定义收藏表情查询（来自 emoticon/emoticon.db）
-    Emoticons {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        query: Option<String>,
-        #[serde(default = "default_limit_50")]
-        limit: usize,
-    },
-    /// 群聊列表与群公告（来自 contact.db chat_room + chat_room_info_detail）
-    Groups {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        query: Option<String>,
-        #[serde(default, skip_serializing_if = "is_false")]
-        with_announcement: bool,
-        #[serde(default = "default_limit_50")]
-        limit: usize,
-    },
     /// 已关注公众号列表（来自 contact.db biz_info）
     BizAccounts {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         query: Option<String>,
-        #[serde(default = "default_limit_50")]
-        limit: usize,
-    },
-    /// 群接龙记录（来自 solitaire/solitaire.db）
-    Solitaires {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        chat: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        query: Option<String>,
-        #[serde(default = "default_limit_50")]
-        limit: usize,
-    },
-    /// 聊天里的转账与红包明细（来自 message_*.db wcpayinfo）
-    Payments {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        chat: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        since: Option<i64>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        until: Option<i64>,
         #[serde(default = "default_limit_50")]
         limit: usize,
     },
@@ -316,6 +396,9 @@ fn default_limit_50() -> usize {
 }
 fn default_limit_200() -> usize {
     200
+}
+fn default_context_10() -> usize {
+    10
 }
 fn is_false(v: &bool) -> bool {
     !*v

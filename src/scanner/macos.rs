@@ -1,16 +1,15 @@
 /// macOS WeChat 进程内存密钥扫描器
 ///
-/// 两阶段提取（**都不依赖关闭 SIP**；SIP 保护的是系统组件，不是读微信内存的开关）：
-/// 1. **内存扫描**（需要 `task_for_pid`：通常 = 本机 GUI Terminal + sudo + 开发者工具 TCC）
-///    - 搜索 `x'<64hex_key><32hex_salt>'` 传统 WCDB 缓存格式
+/// 两阶段提取（官方 Hardened Runtime 微信在现代 macOS 下建议关闭 SIP 调试保护
+/// `csrutil enable --without debug` 或完整关闭 SIP，否则内核 `macOSTaskPolicy` 会同时拦截
+/// `task_for_pid` 与 `lldb`/`debugserver`；仅 ad-hoc 签名微信可在开启 SIP 时直接附加）：
+/// 1. **内存扫描**（需要 `task_for_pid`）
+///    - 搜索 `x'<64hex_key><32hex_salt>'` 传统 WCDB 缓存格式（含 4.1+/4.2.x XOR 混淆）
 ///    - 按每个 DB 的 16-byte salt 在堆中找相邻 32-byte raw key
 /// 2. **LLDB hook**（补齐冷分片密钥：用户滚动/打开会话时触发 DB 打开）
 ///    - attach 到 WeChat，hook CommonCrypto `CCCryptorCreate` 等
 ///    - 捕获 32-byte AES key，用 SQLCipher 4 HMAC 与磁盘 DB 匹配
-///    - Hardened Runtime 官方包建议 sudo；部分官网包本身 ad-hoc，用户态 LLDB 即可
-///
-/// 官方 Hardened Runtime 包在本机 GUI Terminal + sudo 下通常可 `task_for_pid`；
-/// 部分官网包本身就是 ad-hoc，无需也不应再重签。
+///    - 已是 ad-hoc 的微信包用户态 LLDB 往往也能工作；官方 Hardened Runtime 包建议关闭 SIP 调试保护 + sudo
 use anyhow::{bail, Context, Result};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -152,17 +151,37 @@ pub fn scan_keys_with_options(
     let mut seen_extra: HashSet<String> = HashSet::new();
 
     // ── Phase 1: 进程内存扫描（需要 task_for_pid） ─────────────────────
+    //
+    // 拿不到 task port 时**不中断**：Hardened Runtime + 完整 SIP 下 `task_for_pid`
+    // 会返回 kr=5（macOSTaskPolicy 拒绝，即使 root 也会被拒）；仍降级为警告并尝试
+    // Phase 2 LLDB hook（ad-hoc 包或特定环境下可能成功，失败时会透出真实 stderr）。
     if is_root {
-        let task = obtain_task_port(pid, signature)?;
-        eprintln!("Got task port: {}", task);
-        eprintln!("扫描进程内存寻找密钥（x'hex' + salt 邻接）...");
-        let scanned = scan_memory(task, &salt_bytes, &mut raw_keys, &mut extra_keys, &mut seen_extra)?;
-        eprintln!(
-            "内存扫描完成：x'hex' 候选 {} 个，salt 邻接候选 {} 个（读取约 {:.1} MB）",
-            raw_keys.len(),
-            extra_keys.len(),
-            scanned as f64 / (1024.0 * 1024.0)
-        );
+        match obtain_task_port(pid, signature) {
+            Ok(task) => {
+                eprintln!("Got task port: {}", task);
+                eprintln!("扫描进程内存寻找密钥（x'hex' + salt 邻接）...");
+                let scanned = scan_memory(
+                    task,
+                    &salt_bytes,
+                    &mut raw_keys,
+                    &mut extra_keys,
+                    &mut seen_extra,
+                )?;
+                eprintln!(
+                    "内存扫描完成：x'hex' 候选 {} 个，salt 邻接候选 {} 个（读取约 {:.1} MB）",
+                    raw_keys.len(),
+                    extra_keys.len(),
+                    scanned as f64 / (1024.0 * 1024.0)
+                );
+            }
+            Err(e) => {
+                eprintln!(
+                    "内存扫描不可用（{}）\n\
+                     继续尝试 LLDB hook（若微信为官方 Hardened Runtime 签名且 SIP 调试保护开启，内核也会拒绝 debugserver 附加）…",
+                    e
+                );
+            }
+        }
     } else {
         eprintln!(
             "当前非 root：跳过 Mach 内存扫描。若 WeChat 为 ad-hoc 签名，将仅依赖 LLDB hook。"
@@ -270,7 +289,7 @@ pub fn scan_keys_with_options(
             "未能提取任何密钥。请从本机 Terminal 运行：\n\
              {}\n\
              等待期间在微信中打开/滚动相关聊天以触发冷分片加载。\n\
-             SIP 无需关闭；不要预先 ad-hoc 重签官方包。",
+             若目标为官方 Hardened Runtime 微信且在现代 macOS 下被拒绝，建议在恢复模式关闭 SIP 调试保护（csrutil enable --without debug）或关闭 SIP。",
             crate::config::RECOMMENDED_KEY_EXTRACT_HINT
         );
     }
@@ -291,17 +310,18 @@ fn obtain_task_port(pid: libc::pid_t, signature: SignatureKind) -> Result<mach_p
              Terminal，并在系统提示时允许「开发者工具」权限。"
         }
         SignatureKind::HardenedRuntime => {
-            "当前 WeChat 是官方 Hardened Runtime 签名。请从本机 GUI Terminal \
-             重试，并在「隐私与安全性 → 开发者工具」中允许该 Terminal。只有 SSH \
-             等无 GUI 场景仍被拒绝时，才考虑有副作用的 ad-hoc 重签。"
+            "当前 WeChat 是官方 Hardened Runtime 签名（无 get-task-allow）。\
+             现代 macOS 开启完整 SIP 时，内核 macOSTaskPolicy 会同时拦截 task_for_pid 和 lldb。\
+             建议在恢复模式执行 `csrutil enable --without debug`（仅关闭调试保护）或 `csrutil disable` 后重试；\
+             不建议自行 ad-hoc 重签官方微信（会导致 TCC 权限失效与频繁弹窗）。"
         }
         SignatureKind::Unknown => {
-            "请从本机 GUI Terminal 重试，并检查「隐私与安全性 → 开发者工具」权限。"
+            "请从本机 GUI Terminal + sudo 重试；若微信带 Hardened Runtime，建议关闭 SIP 调试保护（csrutil enable --without debug）。"
         }
     };
     bail!(
         "task_for_pid 失败 (kr={})。\n{}\n\
-         SIP 无需关闭；wx-cli 不会自动修改 WeChat.app。",
+         wx-cli 不会自动修改 WeChat.app。",
         kr,
         advice
     )
@@ -468,42 +488,27 @@ fn scan_region(
 ///
 /// 脚本在 `seconds` 后自动 `process detach`，避免强杀 lldb 把微信留在 SIGSTOP。
 fn hook_keys_via_lldb(pid: libc::pid_t, seconds: u64, allow_user: bool) -> Result<Vec<String>> {
-    let lldb = find_lldb()
-        .context("找不到 lldb。请安装 Xcode Command Line Tools：xcode-select --install")?;
-
-    let tmp_dir = std::env::temp_dir().join(format!("wx-cli-hook-{}", std::process::id()));
-    std::fs::create_dir_all(&tmp_dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp_dir, std::fs::Permissions::from_mode(0o700));
-    }
-    let script_path = tmp_dir.join("wx_hook.py");
-    let keys_path = tmp_dir.join("keys.txt");
-    let done_path = tmp_dir.join("done");
-    let _ = std::fs::remove_file(&keys_path);
-    let _ = std::fs::remove_file(&done_path);
-    // 预先创建空 keys 文件并收紧权限，避免 lldb 以默认 umask 写出 world-readable 密钥
-    {
-        let _ = std::fs::File::create(&keys_path);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&keys_path, std::fs::Permissions::from_mode(0o600));
-        }
-    }
-    std::fs::write(
-        &script_path,
-        lldb_hook_script(
-            keys_path.to_string_lossy().as_ref(),
-            done_path.to_string_lossy().as_ref(),
-            seconds,
-        ),
-    )?;
-
     if !allow_user && unsafe { libc::geteuid() } != 0 {
         bail!("LLDB hook 需要 root 或 ad-hoc 签名的 WeChat");
     }
+
+    let lldb = find_lldb()
+        .context("找不到 lldb。请安装 Xcode Command Line Tools：xcode-select --install")?;
+
+    // 在共享临时目录下使用 128-bit 随机目录名 + 原子 mkdir(0700) + O_CREAT|O_EXCL(0600)，
+    // 并由 Drop guard 保证退出自动清理，避免预测性路径与符号链接劫持（CWE-377 / CWE-59）。
+    let tmp_dir = super::private_temp::PrivateTempDir::create("wx-cli-hook")?;
+    let keys_path = tmp_dir.create_exclusive_file("keys.txt", b"")?;
+    let done_path = tmp_dir.path().join("done");
+    let script = lldb_hook_script(
+        keys_path.to_string_lossy().as_ref(),
+        done_path.to_string_lossy().as_ref(),
+        seconds,
+    );
+    let script_path = tmp_dir.create_exclusive_file("wx_hook.py", script.as_bytes())?;
+
+    // 启动 LLDB 前再次校验目录属主与权限，防止中途被替换
+    tmp_dir.verify()?;
 
     let mut cmd = Command::new(&lldb);
     cmd.args([
@@ -533,18 +538,29 @@ fn hook_keys_via_lldb(pid: libc::pid_t, seconds: u64, allow_user: bool) -> Resul
             break;
         }
         if let Some(status) = child.try_wait()? {
-            if !status.success() && !keys_path.exists() {
-                let mut stderr = String::new();
-                if let Some(mut s) = child.stderr.take() {
-                    use std::io::Read;
-                    let _ = s.read_to_string(&mut stderr);
+            if !status.success() {
+                // keys 文件是预创建的空文件，不能用 !keys_path.exists() 判断成败：
+                // attach 被拒时 lldb 非零退出，这里必须把真实 stderr 透出来，
+                // 否则会被误报成“LLDB hook 捕获到 0 个 key”。
+                let has_keys = std::fs::read_to_string(&keys_path)
+                    .map(|c| c.lines().any(|l| l.trim().len() == 64))
+                    .unwrap_or(false);
+                if !has_keys {
+                    let mut stderr = String::new();
+                    if let Some(mut s) = child.stderr.take() {
+                        use std::io::Read;
+                        let _ = s.read_to_string(&mut stderr);
+                    }
+                    let detail: String = stderr.chars().take(400).collect();
+                    bail!(
+                        "lldb 退出异常（大概率 attach 被内核拒绝）：{} {}\n\
+                         常见修复：1) 若微信为官方 Hardened Runtime 签名，建议在恢复模式关闭 SIP 调试保护（csrutil enable --without debug）或关闭 SIP；\
+                         2) 确认已开启 Developer Mode（sudo DevToolsSecurity -enable 后重启）；\
+                         3) 在「系统设置 → 隐私与安全性 → 开发者工具」勾选当前终端",
+                        status,
+                        detail
+                    );
                 }
-                let _ = std::fs::remove_dir_all(&tmp_dir);
-                bail!(
-                    "lldb 退出异常: {} {}",
-                    status,
-                    stderr.chars().take(400).collect::<String>()
-                );
             }
             break;
         }
@@ -571,7 +587,6 @@ fn hook_keys_via_lldb(pid: libc::pid_t, seconds: u64, allow_user: bool) -> Resul
             keys.push(line);
         }
     }
-    let _ = std::fs::remove_dir_all(&tmp_dir);
     Ok(keys)
 }
 
@@ -604,6 +619,8 @@ fn find_lldb() -> Option<PathBuf> {
 }
 
 fn lldb_hook_script(keys_path: &str, done_path: &str, seconds: u64) -> String {
+    let keys_json = serde_json::to_string(keys_path).unwrap_or_else(|_| "\"\"".to_string());
+    let done_json = serde_json::to_string(done_path).unwrap_or_else(|_| "\"\"".to_string());
     // arm64 ABI:
     //   CCCryptorCreate(op, alg, options, key, keyLength, iv, cryptorRef)
     //     x3=key, x4=keyLength
@@ -612,18 +629,24 @@ fn lldb_hook_script(keys_path: &str, done_path: &str, seconds: u64) -> String {
     format!(
         r#"# auto-generated by wx-cli
 import lldb
+import os
 import threading
 import time
 
-OUT = r"{keys_path}"
-DONE = r"{done_path}"
+OUT = {keys_json}
+DONE = {done_json}
 SECONDS = {seconds}
 captured = set()
 _debugger = None
 
+def _open_nofollow(path, flags, mode="w"):
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags | nofollow, 0o600)
+    return os.fdopen(fd, mode)
+
 def _save(hx):
     try:
-        with open(OUT, "a") as f:
+        with _open_nofollow(OUT, os.O_WRONLY | os.O_APPEND, "a") as f:
             f.write(hx + "\n")
     except Exception:
         pass
@@ -672,7 +695,8 @@ def _finish():
     except Exception as e:
         print("[wx-cli hook] detach err " + str(e), flush=True)
     try:
-        open(DONE, "w").write("ok\n")
+        with _open_nofollow(DONE, os.O_WRONLY | os.O_CREAT | os.O_EXCL) as f:
+            f.write("ok\n")
     except Exception:
         pass
 
@@ -695,7 +719,8 @@ def __lldb_init_module(debugger, _internal_dict):
         bp.SetScriptCallbackFunction(__name__ + ".on_cc")
         bp.SetAutoContinue(True)
         print("[wx-cli hook] " + name + " locs=" + str(n), flush=True)
-    open(OUT, "w").close()
+    with _open_nofollow(OUT, os.O_WRONLY | os.O_TRUNC):
+        pass
     print("[wx-cli hook] ready for %ds → %s" % (SECONDS, OUT), flush=True)
     t = threading.Thread(target=_finish, daemon=True)
     t.start()

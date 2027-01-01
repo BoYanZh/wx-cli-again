@@ -37,7 +37,7 @@ pub fn cmd_init(force: bool, hook_seconds: Option<u64>) -> Result<()> {
                                 .collect();
                             println!(
                                 "[wx] 警告：磁盘上仍有 {} 个加密 DB 没有密钥（关键 {} 个，例如 {}）。\n\
-                                 运行 {} 重新提取，{}。",
+                                 运行 {} 重新提取，并在等待期间打开对应聊天以触发冷分片解密。",
                                 missing.len(),
                                 critical.len(),
                                 critical
@@ -46,8 +46,7 @@ pub fn cmd_init(force: bool, hook_seconds: Option<u64>) -> Result<()> {
                                     .or(missing.first())
                                     .map(|s| s.as_str())
                                     .unwrap_or(""),
-                                config::RECOMMENDED_KEY_EXTRACT,
-                                config::COLD_SHARD_ADVICE
+                                config::RECOMMENDED_KEY_EXTRACT
                             );
                         }
                     }
@@ -61,11 +60,24 @@ pub fn cmd_init(force: bool, hook_seconds: Option<u64>) -> Result<()> {
     let db_dir = resolve_db_dir(&config_path)?;
     println!("数据目录: {}", db_dir.display());
 
-    // 读取已有密钥（验证仍有效的保留，避免 force 扫描不全时丢 key）
-    let keys_file_path = config_path
-        .parent()
-        .unwrap_or(Path::new("."))
-        .join("all_keys.json");
+    // 读取已有密钥（验证仍有效的保留，避免 force 扫描不全时丢 key）。
+    // 尊重 config.json 中自定义的 keys_file（绝对/相对路径），
+    // 否则 force 提取的结果会写错文件，daemon 永远读不到新密钥。
+    let keys_file_setting = if config_path.exists() {
+        std::fs::read_to_string(&config_path)
+            .ok()
+            .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok())
+            .and_then(|v| {
+                v.get("keys_file")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.to_string())
+            })
+            .unwrap_or_else(|| "all_keys.json".to_string())
+    } else {
+        "all_keys.json".to_string()
+    };
+    let keys_file_path = resolve_keys_path(&config_path, &keys_file_setting);
     let existing_entries = load_existing_entries(&keys_file_path, &db_dir).unwrap_or_default();
     if !existing_entries.is_empty() {
         println!(
@@ -81,29 +93,34 @@ pub fn cmd_init(force: bool, hook_seconds: Option<u64>) -> Result<()> {
         ..ScanOptions::default()
     };
     if let Some(secs) = hook_seconds {
-        opts.hook_seconds = secs;
-        opts.auto_hook = secs > 0;
+        #[cfg(windows)]
+        {
+            eprintln!(
+                "[wx] 提示：Windows 内存扫描为即时模式，--hook-seconds={} 仅用于 macOS LLDB 捕获，已忽略。",
+                secs
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            opts.hook_seconds = secs;
+            opts.auto_hook = secs > 0;
+        }
     }
     let scanned = scanner::scan_keys_with_options(&db_dir, opts)?;
     // scan 内部已合并 known；再 merge 一次保证兜底
     let entries = scanner::merge_key_entries(&scanned, &existing_entries);
 
     if entries.is_empty() {
-        let msg = format!(
+        bail!(
             "没有任何候选 key 能解密所选数据目录中的数据库，已保留现有配置和 key 文件。\n\
              当前数据目录: {}\n\
              如果本机登录过多个微信账号，请确认该目录属于当前正在运行的账号；\
              退出其他账号并让当前账号产生一条新消息后，再运行：\n\
              {}\n\
-             冷分片（久未打开的 message_N.db）用同一条命令，{}。",
+             冷分片（久未打开的 message_N.db）同一命令，等待期间滚动/打开对应会话。",
             db_dir.display(),
-            config::RECOMMENDED_KEY_EXTRACT,
-            config::COLD_SHARD_ADVICE
+            config::RECOMMENDED_KEY_EXTRACT
         );
-        // Windows: 明确 hook 参数无效；macOS/Linux: 不加任何内容，保持原文案
-        #[cfg(windows)]
-        let msg = format!("{}\n{}", msg, config::KEY_EXTRACT_PLATFORM_NOTE);
-        bail!("{}", msg);
     }
 
     // === 权限边界 ===
@@ -165,9 +182,9 @@ pub fn cmd_init(force: bool, hook_seconds: Option<u64>) -> Result<()> {
         }
         if !critical.is_empty() {
             println!(
-                "补齐关键分片：{}\n{}。",
-                config::RECOMMENDED_KEY_EXTRACT,
-                config::COLD_SHARD_ADVICE
+                "补齐关键分片：{}\n\
+                 等待期间请在微信中打开相关聊天/滚动历史，触发冷分片加载。",
+                config::RECOMMENDED_KEY_EXTRACT
             );
         }
     }
@@ -198,12 +215,24 @@ pub fn cmd_init(force: bool, hook_seconds: Option<u64>) -> Result<()> {
     {
         println!();
         println!("[macOS] 说明：");
-        println!("  · SIP 无需关闭；wx-cli 不会自动 ad-hoc 重签 WeChat.app。");
+        println!("  · wx-cli 不会自动 ad-hoc 重签 WeChat.app（避免破坏 TCC 权限）。");
         println!(
-            "  · 官网部分 4.x 包本身已是 ad-hoc，可直接用户态 LLDB hook，无需 sudo 重签。"
+            "  · 官方 Hardened Runtime 包在现代 macOS 下建议关闭 SIP 调试保护（恢复模式执行 csrutil enable --without debug 或 csrutil disable）。"
         );
         println!(
-            "  · 官方 Hardened Runtime 包：内存扫描请 sudo；补冷分片用 --hook-seconds。"
+            "  · 密钥落盘 ~/.wx-cli/all_keys.json 后，日常查询无需 sudo，也不再依赖附加微信进程。"
+        );
+    }
+
+    #[cfg(windows)]
+    {
+        println!();
+        println!("[Windows] 说明：");
+        println!(
+            "  · 密钥落盘 ~/.wx-cli/all_keys.json 后，日常查询与 daemon 全程离线只读，无需管理员权限，也不再触碰 Weixin.exe 进程。"
+        );
+        println!(
+            "  · 若通过 Agent 沙箱下载二进制，请确保 wx.exe 不带 Low 完整性标签（优先使用官方 install.ps1 安装到 %LOCALAPPDATA%\\wx-cli）。"
         );
     }
 

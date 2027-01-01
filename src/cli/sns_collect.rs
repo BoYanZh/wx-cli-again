@@ -435,11 +435,12 @@ async fn fetch_and_decrypt(
             Err(_) => return None,
         };
         if key > 0 {
-            if is_video {
-                isaac64::xor_prefix_in_place(key, &mut data, isaac64::VIDEO_ENCRYPT_PREFIX_LEN);
+            let limit = if is_video {
+                Some(isaac64::SNS_VIDEO_ENCRYPT_LEN)
             } else {
-                isaac64::xor_in_place(key, &mut data);
-            }
+                None
+            };
+            isaac64::decrypt_sns_media_in_place(&mut data, key, limit);
         }
         if let Some(ext) = detect_media_ext(&data, is_video) {
             return Some((data, ext));
@@ -619,8 +620,16 @@ fn write_monthly_markdown(out_dir: &Path, posts: &[Value]) -> Result<Vec<String>
                 buf.push_str("\n\n");
             }
 
-            let link_url = p.get("link_url").and_then(|v| v.as_str()).unwrap_or("");
-            let link_title = p.get("link_title").and_then(|v| v.as_str()).unwrap_or("");
+            let link_url = p
+                .get("link_url")
+                .or_else(|| p.get("url"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let link_title = p
+                .get("link_title")
+                .or_else(|| p.get("title"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             if !link_url.is_empty() {
                 let label = if link_title.is_empty() {
                     link_url
@@ -630,7 +639,11 @@ fn write_monthly_markdown(out_dir: &Path, posts: &[Value]) -> Result<Vec<String>
                 buf.push_str(&format!("> 链接：[{label}]({link_url})\n\n"));
             }
 
-            if let Some(ff) = p.get("finder_feed").and_then(|v| v.as_object()) {
+            if let Some(ff) = p
+                .get("finder_feed")
+                .or_else(|| p.get("finder"))
+                .and_then(|v| v.as_object())
+            {
                 let nick = ff.get("nickname").and_then(|v| v.as_str()).unwrap_or("");
                 let desc = ff.get("desc").and_then(|v| v.as_str()).unwrap_or("");
                 let summary = match (nick.is_empty(), desc.is_empty()) {
@@ -739,6 +752,12 @@ fn write_html_viewer(
                 "location_detail",
                 "app_name",
                 "music",
+                "title",
+                "url",
+                "article",
+                "link",
+                "finder",
+                "weapp",
                 "link_title",
                 "link_url",
                 "finder_feed",
@@ -973,13 +992,16 @@ function renderCard(p) {
   if (p.content) {
     const c = document.createElement('p'); c.className = 'content'; c.textContent = p.content; art.append(c);
   }
-  if (p.link_url) {
-    const a = document.createElement('a'); a.className = 'card-link'; a.href = p.link_url; a.target = '_blank'; a.rel = 'noreferrer';
-    a.textContent = '🔗 ' + (p.link_title || p.link_url); art.append(a);
+  const linkUrl = p.link_url || p.url || '';
+  const linkTitle = p.link_title || p.title || '';
+  const ff = p.finder_feed || p.finder;
+  if (linkUrl && !ff) {
+    const a = document.createElement('a'); a.className = 'card-link'; a.href = linkUrl; a.target = '_blank'; a.rel = 'noreferrer';
+    a.textContent = '🔗 ' + (linkTitle || linkUrl); art.append(a);
   }
-  if (p.finder_feed) {
+  if (ff) {
     const f = document.createElement('div'); f.className = 'finder';
-    const parts = [p.finder_feed.nickname, p.finder_feed.desc].filter(Boolean);
+    const parts = [ff.nickname, ff.desc].filter(Boolean);
     f.textContent = '🎬 视频号：' + parts.join(' — '); art.append(f);
   }
   if (p.music) {
@@ -1032,11 +1054,12 @@ function applyFilter() {
     if (hm && !(p.local_media && p.local_media.length)) return false;
     if (q) {
       const ld = p.location_detail || {};
+      const ff = p.finder_feed || p.finder;
       const hay = [
-        p.author, p.content, p.link_title, p.location, p.app_name,
+        p.author, p.content, p.link_title, p.title, p.location, p.app_name,
         ld.country, ld.city, ld.poi_address,
         p.music && p.music.singer, p.music && p.music.album,
-        p.finder_feed && p.finder_feed.nickname, p.finder_feed && p.finder_feed.desc,
+        ff && ff.nickname, ff && ff.desc,
       ].filter(Boolean).join('\n').toLowerCase();
       if (!hay.includes(q)) return false;
     }

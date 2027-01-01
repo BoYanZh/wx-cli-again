@@ -67,12 +67,6 @@ pub struct AttachmentId {
     /// 缺省时 resolver 会按 `find_msg_tables` 逻辑全量扫
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub db: Option<u8>,
-    /// 可选 hint：视频/文件消息 XML 里的 MD5（用于 hardlink.db 精确查找）
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub md5: Option<String>,
-    /// 可选 hint：文件消息的原始文件名（用于 hardlink.db 兜底匹配与保留输出文件名）
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub file_name: Option<String>,
 }
 
 impl AttachmentId {
@@ -107,8 +101,6 @@ mod tests {
             create_time: 1_715_678_901,
             kind: AttachmentKind::Image,
             db: None,
-            md5: None,
-            file_name: None,
         };
         let s = id.encode().unwrap();
         let back = AttachmentId::decode(&s).unwrap();
@@ -128,15 +120,11 @@ mod tests {
             create_time: 1,
             kind: AttachmentKind::Image,
             db: Some(2),
-            md5: Some("d3ba58545bdacea3f16411a127460be0".into()),
-            file_name: Some("report.pdf".into()),
         };
         let s = id.encode().unwrap();
         assert!(!s.contains('=')); // base64url no-pad
         let back = AttachmentId::decode(&s).unwrap();
         assert_eq!(back.db, Some(2));
-        assert_eq!(back.md5.as_deref(), Some("d3ba58545bdacea3f16411a127460be0"));
-        assert_eq!(back.file_name.as_deref(), Some("report.pdf"));
     }
 
     #[test]
@@ -158,8 +146,6 @@ mod tests {
             create_time: 0,
             kind: AttachmentKind::Image,
             db: None,
-            md5: None,
-            file_name: None,
         };
         let s = id.encode().unwrap();
         assert!(AttachmentId::decode(&s).is_err());

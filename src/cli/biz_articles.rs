@@ -28,3 +28,8 @@ pub fn cmd_biz_articles(
         .unwrap_or(serde_json::Value::Array(vec![]));
     print_value(&data, &resolve(json))
 }
+
+pub fn cmd_biz_accounts(query: Option<String>, limit: usize, json: bool) -> Result<()> {
+    let resp = transport::send(Request::BizAccounts { query, limit })?;
+    print_value(&resp.data, &resolve(json))
+}

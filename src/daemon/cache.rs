@@ -82,6 +82,9 @@ pub struct DbCache {
     all_keys: std::sync::RwLock<HashMap<String, String>>,
     /// 密钥世代：`replace_keys` 后 in-flight 解密结果不得再安装。
     key_epoch: AtomicU64,
+    /// Windows 并发读冲突时回退的不可变缓存世代号。
+    #[cfg_attr(not(windows), allow(dead_code))]
+    cache_gen: AtomicU64,
     inner: Arc<Mutex<HashMap<String, CacheEntry>>>,
     /// per-`rel_key` 写锁：Path2/Path3 持有；不同 DB 仍可并行。
     rel_key_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
@@ -109,6 +112,7 @@ impl DbCache {
             mtime_file,
             all_keys: std::sync::RwLock::new(all_keys),
             key_epoch: AtomicU64::new(0),
+            cache_gen: AtomicU64::new(1),
             inner: Arc::new(Mutex::new(HashMap::new())),
             rel_key_locks: Mutex::new(HashMap::new()),
             save_lock: Mutex::new(()),
@@ -155,22 +159,54 @@ impl DbCache {
         Ok(())
     }
 
-    /// temp → final。Unix 上 rename 替换后旧 fd 仍指向旧 inode；Windows 先删目标。
-    fn atomic_install_cache(tmp: &Path, final_path: &Path) -> Result<()> {
+    /// temp → final。
+    /// - Unix：原子 `rename`，旧 fd 仍指向旧 inode；
+    /// - Windows：清只读位 + 20×10ms 重试避开 Defender 瞬时占用；若目标正被并发 `CacheHit`
+    ///   读者持有句柄无法覆盖，则无缝落盘到不可变世代文件 `<stem>-g<gen>.db`，避免 `ERROR_SHARING_VIOLATION`。
+    fn atomic_install_cache(&self, tmp: &Path, final_path: &Path) -> Result<PathBuf> {
         #[cfg(windows)]
         {
-            if final_path.exists() {
-                let _ = std::fs::remove_file(final_path);
+            match replace_file_windows_safe(tmp, final_path, 10) {
+                Ok(()) => return Ok(final_path.to_path_buf()),
+                Err(err) if is_windows_sharing_err(&err) => {
+                    let gen_id = self.cache_gen.fetch_add(1, Ordering::Relaxed);
+                    let stem = final_path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("cache");
+                    let base_stem = stem.split("-g").next().unwrap_or(stem);
+                    let gen_path = final_path.with_file_name(format!("{}-g{}.db", base_stem, gen_id));
+                    std::fs::rename(tmp, &gen_path).with_context(|| {
+                        format!(
+                            "Windows 不可变世代缓存安装失败: {} → {}",
+                            tmp.display(),
+                            gen_path.display()
+                        )
+                    })?;
+                    return Ok(gen_path);
+                }
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!(
+                            "原子替换缓存失败: {} → {}",
+                            tmp.display(),
+                            final_path.display()
+                        )
+                    });
+                }
             }
         }
-        std::fs::rename(tmp, final_path).with_context(|| {
-            format!(
-                "原子替换缓存失败: {} → {}",
-                tmp.display(),
-                final_path.display()
-            )
-        })?;
-        Ok(())
+        #[cfg(not(windows))]
+        {
+            std::fs::rename(tmp, final_path).with_context(|| {
+                format!(
+                    "原子替换缓存失败: {} → {}",
+                    tmp.display(),
+                    final_path.display()
+                )
+            })?;
+            Ok(final_path.to_path_buf())
+        }
     }
 
     /// 数据库根目录（即 `<wxchat_base>/db_storage`）。
@@ -231,7 +267,24 @@ impl DbCache {
             paths
         };
         for rel in old_rels.into_iter().chain(new_keys.keys().cloned()) {
-            stale_paths.push(self.cache_file_path(&rel));
+            let base = self.cache_file_path(&rel);
+            stale_paths.push(base.clone());
+            // 同时清理 Windows 并发冲突时生成的 `<hash>-g*.db` 世代文件
+            if let Some(stem) = base.file_stem().and_then(|s| s.to_str()) {
+                let prefix = format!("{}-g", stem);
+                if let Ok(entries) = std::fs::read_dir(&self.cache_dir) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if p.file_name()
+                            .and_then(|n| n.to_str())
+                            .map(|n| n.starts_with(&prefix) && n.ends_with(".db"))
+                            .unwrap_or(false)
+                        {
+                            stale_paths.push(p);
+                        }
+                    }
+                }
+            }
         }
         stale_paths.sort();
         stale_paths.dedup();
@@ -281,11 +334,13 @@ impl DbCache {
             let _ = std::fs::remove_file(final_path);
             return Ok(None);
         }
-        if tmp.exists() {
-            Self::atomic_install_cache(tmp, final_path)?;
-        } else if !final_path.exists() {
+        let installed_path = if tmp.exists() {
+            self.atomic_install_cache(tmp, final_path)?
+        } else if final_path.exists() {
+            final_path.to_path_buf()
+        } else {
             anyhow::bail!("缓存产物缺失: {}", final_path.display());
-        }
+        };
         // rename 后再确认一次（replace 可能刚结束）
         let key_ok = self
             .key_hex(rel_key)
@@ -293,19 +348,24 @@ impl DbCache {
             .map(|k| k == used_key_hex)
             .unwrap_or(false);
         if !self.epoch_still_current(epoch_start) || !key_ok {
-            let _ = std::fs::remove_file(final_path);
+            let _ = std::fs::remove_file(&installed_path);
             return Ok(None);
         }
-        inner.insert(
+        if let Some(prev) = inner.insert(
             rel_key.to_string(),
             CacheEntry {
                 db_mtime: db_mt,
                 wal_mtime: wal_mt,
-                decrypted_path: final_path.to_path_buf(),
+                decrypted_path: installed_path.clone(),
             },
-        );
+        ) {
+            if prev.decrypted_path != installed_path {
+                // 延迟最佳努力回收旧世代（若 Windows 上仍有读者持有，下次启动/替换再收）
+                let _ = std::fs::remove_file(&prev.decrypted_path);
+            }
+        }
         Ok(Some(CacheResolve {
-            path: final_path.to_path_buf(),
+            path: installed_path,
             mode,
         }))
     }
@@ -324,14 +384,26 @@ impl DbCache {
 
         let src2 = src.clone();
         let key2 = key_hex.clone();
-        let online = tokio::task::spawn_blocking(move || sqlcipher::open_encrypted_readonly(&src2, &key2))
-            .await
-            .context("online open task join failed")?;
+        let online = tokio::task::spawn_blocking(move || {
+            let wal_path = wal_path_for(&src2);
+            if wal::inspect_wal(&wal_path) == wal::WalInspection::ZeroSeededCommitted {
+                return Ok::<_, anyhow::Error>(None);
+            }
+            sqlcipher::open_encrypted_readonly(&src2, &key2).map(Some)
+        })
+        .await
+        .context("online open task join failed")?;
 
         match online {
-            Ok(conn) => {
+            Ok(Some(conn)) => {
                 // 不刷屏：仅在 debug 或首次可考虑日志；这里用安静路径
                 return Ok(Some((conn, CacheMode::Online)));
+            }
+            Ok(None) => {
+                eprintln!(
+                    "[cache] 检测到零种子已提交 WAL {}，绕过 online 路径走校验缓存恢复",
+                    rel_key
+                );
             }
             Err(e) => {
                 eprintln!(
@@ -347,9 +419,17 @@ impl DbCache {
         };
         let path = r.path.clone();
         let mode = r.mode;
-        let conn = tokio::task::spawn_blocking(move || Connection::open(&path))
-            .await
-            .context("open cached db task join failed")??;
+        let conn = tokio::task::spawn_blocking(move || {
+            let conn = Connection::open_with_flags(
+                &path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            let _ = conn.execute_batch("PRAGMA query_only = ON");
+            Ok::<_, rusqlite::Error>(conn)
+        })
+        .await
+        .context("open cached db task join failed")??;
         Ok(Some((conn, mode)))
     }
 
@@ -442,7 +522,19 @@ impl DbCache {
         if let Ok(json) = serde_json::to_string_pretty(&data) {
             let tmp = mtime_file.with_extension("json.tmp");
             if tokio::fs::write(&tmp, json).await.is_ok() {
-                let _ = tokio::fs::rename(&tmp, mtime_file).await;
+                let tmp_sync = tmp.clone();
+                let dst_sync = mtime_file.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    #[cfg(windows)]
+                    {
+                        let _ = replace_file_windows_safe(&tmp_sync, &dst_sync, 20);
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let _ = std::fs::rename(&tmp_sync, &dst_sync);
+                    }
+                })
+                .await;
             }
         }
     }
@@ -584,7 +676,7 @@ impl DbCache {
             }
         }
 
-        // Path 3: 全量解密只落 temp；持 inner 校验 epoch+key 后才 rename+insert
+        // Path 3: 全量解密只落 temp；拷贝前后做源库稳定性围栏（防微信中途 checkpoint 撕页）
         let out_path = self.cache_file_path(rel_key);
         let t0 = std::time::Instant::now();
         let db_path2 = db_path.clone();
@@ -592,7 +684,7 @@ impl DbCache {
         let tmp2 = tmp.clone();
         let wal_path3 = wal_path.clone();
         let key_copy = enc_key_bytes;
-        tokio::task::spawn_blocking(move || {
+        let (final_db_mt, final_wal_mt) = tokio::task::spawn_blocking(move || {
             if !crypto::validate_raw_key_for_db(&db_path2, &key_copy) {
                 anyhow::bail!(
                     "密钥无法通过源库 HMAC/页头校验: {}（请 {} 或 wx key set）",
@@ -600,15 +692,41 @@ impl DbCache {
                     crate::config::RECOMMENDED_KEY_EXTRACT
                 );
             }
-            if tmp2.exists() {
-                let _ = std::fs::remove_file(&tmp2);
+            let mut last_err: Option<anyhow::Error> = None;
+            for attempt in 0..3 {
+                if attempt > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(50 * attempt as u64));
+                }
+                let before = source_stamp(&db_path2, &wal_path3);
+                if tmp2.exists() {
+                    let _ = std::fs::remove_file(&tmp2);
+                }
+                let run_res = (|| -> Result<()> {
+                    crypto::full_decrypt(&db_path2, &tmp2, &key_copy)?;
+                    if wal_path3.exists() {
+                        wal::apply_wal(&wal_path3, &tmp2, &key_copy)?;
+                    }
+                    Self::probe_decrypted_db(&tmp2)?;
+                    Ok(())
+                })();
+                match run_res {
+                    Ok(()) => {
+                        let after = source_stamp(&db_path2, &wal_path3);
+                        // 若主 .db 在解密期间被 checkpoint 改写，重试以保证 .db 与 -wal 同代
+                        if before.0 != after.0 || before.1 != after.1 {
+                            last_err = Some(anyhow::anyhow!(
+                                "源库在解密期间发生写入变更，重试一致性读取"
+                            ));
+                            continue;
+                        }
+                        return Ok::<(u64, u64), anyhow::Error>((after.1, after.3));
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                    }
+                }
             }
-            crypto::full_decrypt(&db_path2, &tmp2, &key_copy)?;
-            if wal_path3.exists() {
-                wal::apply_wal(&wal_path3, &tmp2, &key_copy)?;
-            }
-            Self::probe_decrypted_db(&tmp2)?;
-            Ok::<_, anyhow::Error>(())
+            Err(last_err.unwrap_or_else(|| anyhow::anyhow!("全量解密失败")))
         })
         .await??;
 
@@ -626,8 +744,8 @@ impl DbCache {
                 rel_key,
                 &tmp,
                 &out_path,
-                db_mt,
-                wal_mt,
+                final_db_mt,
+                final_wal_mt,
                 CacheMode::FullDecrypt,
                 &mut inner,
             )?
@@ -648,6 +766,56 @@ pub(super) fn mtime_nanos(path: &Path) -> u64 {
                 .as_nanos() as u64
         })
         .unwrap_or(0)
+}
+
+fn file_len(path: &Path) -> u64 {
+    std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+fn source_stamp(db_path: &Path, wal_path: &Path) -> (u64, u64, u64, u64) {
+    let db_len = file_len(db_path);
+    let db_mt = mtime_nanos(db_path);
+    let (wal_len, wal_mt) = if wal_path.exists() {
+        (file_len(wal_path), mtime_nanos(wal_path))
+    } else {
+        (0, 0)
+    };
+    (db_len, db_mt, wal_len, wal_mt)
+}
+
+#[cfg(windows)]
+fn is_windows_sharing_err(err: &std::io::Error) -> bool {
+    // ERROR_SHARING_VIOLATION (32) / ERROR_ACCESS_DENIED (5)
+    err.kind() == std::io::ErrorKind::PermissionDenied || err.raw_os_error() == Some(32)
+}
+
+#[cfg(windows)]
+#[allow(clippy::permissions_set_readonly_false)]
+fn clear_read_only_windows(path: &Path) {
+    if let Ok(meta) = std::fs::metadata(path) {
+        let mut perms = meta.permissions();
+        if meta.is_file() && perms.readonly() {
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+    }
+}
+
+/// Windows 原子替换：清只读属性 + 重试避开杀软/索引器瞬时句柄占用。
+#[cfg(windows)]
+fn replace_file_windows_safe(tmp: &Path, dst: &Path, max_retries: usize) -> std::io::Result<()> {
+    clear_read_only_windows(dst);
+    let mut attempt = 0usize;
+    loop {
+        match std::fs::rename(tmp, dst) {
+            Ok(()) => return Ok(()),
+            Err(err) if is_windows_sharing_err(&err) && attempt < max_retries => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 /// `foo/bar.db` → `foo/bar.db-wal`（用 OsString 拼接，避免 display() 的 UTF-8 问题）
@@ -1143,5 +1311,143 @@ mod tests {
             "restart-seed",
             "restart + WAL-only change should still reuse cached DB and avoid full_decrypt"
         );
+    }
+
+    #[tokio::test]
+    async fn open_query_conn_recovers_zero_seeded_sqlcipher_wal_without_mutating_source() {
+        let root = unique_tmpdir("zero-seed-e2e");
+        let work_dir = root.join("writer");
+        let db_dir = root.join("db_storage");
+        let cache_dir = root.join("cache");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::create_dir_all(&db_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let raw_key_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let salt_hex = "aabbccddeeff00112233445566778899";
+        let src_writer = work_dir.join("msg.db");
+        {
+            let wconn = Connection::open(&src_writer).unwrap();
+            wconn
+                .execute_batch(&format!(
+                    "PRAGMA key = \"x'{raw_key_hex}{salt_hex}'\";
+                     PRAGMA cipher_page_size = 4096;
+                     PRAGMA kdf_iter = 256000;
+                     PRAGMA cipher_hmac_algorithm = HMAC_SHA512;
+                     PRAGMA cipher_kdf_algorithm = PBKDF2_HMAC_SHA512;
+                     PRAGMA journal_mode = WAL;
+                     PRAGMA wal_autocheckpoint = 0;
+                     CREATE TABLE msgs(body TEXT);
+                     INSERT INTO msgs VALUES ('checkpointed-v1');
+                     PRAGMA wal_checkpoint(TRUNCATE);
+                     INSERT INTO msgs VALUES ('zero-seeded-v2');"
+                ))
+                .unwrap();
+
+            // Copy live .db + uncheckpointed .db-wal before closing writer
+            let rel_path = db_dir.join("message_0.db");
+            let rel_wal = wal_path_for(&rel_path);
+            std::fs::copy(&src_writer, &rel_path).unwrap();
+            let mut wal_bytes = std::fs::read(wal_path_for(&src_writer)).unwrap();
+            assert!(wal_bytes.len() > wal::WAL_HDR_SZ);
+
+            // Re-sign valid WAL frames using (0, 0) checksum seed (Linux WeChat 4.1.x quirk)
+            let magic = u32::from_be_bytes(wal_bytes[0..4].try_into().unwrap());
+            let big_endian = magic == 0x377f_0683;
+            let s1 = u32::from_be_bytes(wal_bytes[16..20].try_into().unwrap());
+            let s2 = u32::from_be_bytes(wal_bytes[20..24].try_into().unwrap());
+            let frame_sz = wal::WAL_FRAME_HDR + crypto::PAGE_SZ;
+            let mut c0 = 0u32;
+            let mut c1 = 0u32;
+            let mut pos = wal::WAL_HDR_SZ;
+            while pos + frame_sz <= wal_bytes.len() {
+                let fs1 = u32::from_be_bytes(wal_bytes[pos + 8..pos + 12].try_into().unwrap());
+                let fs2 = u32::from_be_bytes(wal_bytes[pos + 12..pos + 16].try_into().unwrap());
+                if fs1 != s1 || fs2 != s2 {
+                    break;
+                }
+                let (t0, t1) = wal::wal_checksum(&wal_bytes[pos..pos + 8], big_endian, c0, c1);
+                let (n0, n1) = wal::wal_checksum(
+                    &wal_bytes[pos + wal::WAL_FRAME_HDR..pos + frame_sz],
+                    big_endian,
+                    t0,
+                    t1,
+                );
+                wal_bytes[pos + 16..pos + 20].copy_from_slice(&n0.to_be_bytes());
+                wal_bytes[pos + 20..pos + 24].copy_from_slice(&n1.to_be_bytes());
+                c0 = n0;
+                c1 = n1;
+                pos += frame_sz;
+            }
+            std::fs::write(&rel_wal, &wal_bytes).unwrap();
+            drop(wconn);
+
+            // Confirm standard SQLCipher alone misses zero-seeded-v2 on a throwaway copy
+            let raw_dir = root.join("raw_sqlcipher_check");
+            std::fs::create_dir_all(&raw_dir).unwrap();
+            let raw_db = raw_dir.join("message_0.db");
+            let raw_wal = wal_path_for(&raw_db);
+            std::fs::copy(&rel_path, &raw_db).unwrap();
+            std::fs::copy(&rel_wal, &raw_wal).unwrap();
+            let raw_conn = Connection::open(&raw_db).unwrap();
+            raw_conn
+                .execute_batch(&format!(
+                    "PRAGMA key = \"x'{raw_key_hex}{salt_hex}'\";
+                     PRAGMA cipher_page_size = 4096;
+                     PRAGMA kdf_iter = 256000;
+                     PRAGMA cipher_hmac_algorithm = HMAC_SHA512;
+                     PRAGMA cipher_kdf_algorithm = PBKDF2_HMAC_SHA512;"
+                ))
+                .unwrap();
+            let online_rows: Vec<String> = raw_conn
+                .prepare("SELECT body FROM msgs ORDER BY rowid")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            assert_eq!(online_rows, vec!["checkpointed-v1"]);
+            drop(raw_conn);
+
+            assert_eq!(
+                wal::inspect_wal(&rel_wal),
+                wal::WalInspection::ZeroSeededCommitted
+            );
+            assert!(
+                sqlcipher::open_encrypted_readonly(&rel_path, raw_key_hex).is_err(),
+                "zero-risk online path must skip active -wal sources"
+            );
+
+            // Now verify DbCache::open_query_conn detects zero-seeded WAL and recovers v2
+            let rel_wal_before = std::fs::read(&rel_wal).unwrap();
+            let mut all_keys = HashMap::new();
+            all_keys.insert("message_0.db".to_string(), raw_key_hex.to_string());
+            let cache = DbCache::with_dirs(
+                db_dir.clone(),
+                cache_dir.clone(),
+                cache_dir.join("_mtimes.json"),
+                all_keys,
+            )
+            .await
+            .unwrap();
+
+            let (conn, mode) = cache
+                .open_query_conn("message_0.db")
+                .await
+                .unwrap()
+                .expect("open_query_conn must succeed");
+            assert_ne!(mode, CacheMode::Online);
+            let rows: Vec<String> = conn
+                .prepare("SELECT body FROM msgs ORDER BY rowid")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            assert_eq!(rows, vec!["checkpointed-v1", "zero-seeded-v2"]);
+            // Live source WAL must remain completely untouched
+            assert_eq!(std::fs::read(&rel_wal).unwrap(), rel_wal_before);
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

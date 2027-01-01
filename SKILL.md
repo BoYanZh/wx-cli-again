@@ -212,7 +212,7 @@ Agent 展示群成员时优先用 `display`。需要区分群昵称和联系人�
 
 ### 朋友圈（SNS）
 
-三个命令，作用各不同：
+四个命令，作用各不同：
 
 ```bash
 # 1) 互动通知（点赞 / 评论，默认仅未读）
@@ -227,12 +227,17 @@ wx sns-feed --since 2026-04-01 --until 2026-04-18 -n 100
 # 3) 全文搜索：在正文里找关键词
 wx sns-search "关键词"
 wx sns-search "婚礼" --user "李四" --since 2023-01-01 -n 50
+
+# 4) 增量离线收集：文字 + 转发链接 + 视频号 + ISAAC-64 解密图片/视频
+wx sns-collect                                 # 输出到 ~/.wx-cli/sns-archive
+wx sns-collect -o ./sns-backup --no-video      # 仅收文字、链接和图片
 ```
 
 **字段区分**：
 
 - `sns-notifications` 返回"通知"条目：`type`（`like`/`comment`）、`from_nickname`、`content`（评论正文，点赞为空）、`feed_preview` + `feed_author`（对应的原帖）
-- `sns-feed` / `sns-search` 返回"帖子"条目：`author`、`content`（朋友圈正文）、`media`、`media_count`（图片/视频数）、`location`、`timestamp`；`media` 字段含每张图的 url/thumb/key/token/md5/enc_idx/size，供下游做图片代理或离线渲染。`media_count = media.len()`，按 DOM 解析的合法 `<media>` 子节点计数（malformed XML 返回 0）
+- `sns-feed` / `sns-search` 返回"帖子"条目：`author`、`content`（朋友圈正文）、`content_type`、`link_title`/`link_url`（转发链接）、`finder_feed`（视频号）、`media`、`media_count`（图片/视频数）、`location`、`timestamp`；`media` 字段含每张图/视频的 id/url/thumb/key/enc_key/token/md5/enc_idx/size，供下游做图片代理或离线渲染。`media_count = media.len()`，按 DOM 解析的合法 `<media>` 子节点计数（malformed XML 返回 0）
+- `sns-collect` 增量生成 `posts.jsonl`、`markdown/YYYY-MM.md`、`media/YYYY-MM/` 与 `state.json`，重复运行自动按 `tid` 去重并跳过已下载的媒体文件
 
 > 只保存你本地刷到过的朋友圈（微信 app 按需下载）。没刷到过的帖子不在本地，任何命令都拿不到。
 

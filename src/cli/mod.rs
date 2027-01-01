@@ -15,6 +15,7 @@ pub mod new_messages;
 pub mod output;
 pub mod search;
 pub mod sessions;
+pub mod sns_collect;
 pub mod sns_feed;
 pub mod sns_notifications;
 pub mod sns_search;
@@ -291,6 +292,36 @@ enum Commands {
         /// 限定作者（昵称 / 备注名 / 微信 ID）
         #[arg(long)]
         user: Option<String>,
+        /// 输出 JSON（默认 YAML）
+        #[arg(long)]
+        json: bool,
+    },
+    /// 增量收集本地朋友圈文字、链接与图片/视频并生成离线归档
+    SnsCollect {
+        /// 归档输出目录（默认 ~/.wx-cli/sns-archive）
+        #[arg(short = 'o', long)]
+        output: Option<std::path::PathBuf>,
+        /// 最多拉取条数（默认全部，上限 10000）
+        #[arg(short = 'n', long, default_value = "10000")]
+        limit: usize,
+        /// 起始时间 YYYY-MM-DD
+        #[arg(long)]
+        since: Option<String>,
+        /// 结束时间 YYYY-MM-DD
+        #[arg(long)]
+        until: Option<String>,
+        /// 限定作者（昵称 / 备注名 / 完整微信号 / wxid）
+        #[arg(long)]
+        user: Option<String>,
+        /// 仅收集文字与元数据，不下载图片/视频
+        #[arg(long)]
+        no_media: bool,
+        /// 下载图片和封面但跳过视频文件
+        #[arg(long)]
+        no_video: bool,
+        /// 媒体并发下载数
+        #[arg(long, default_value = "12")]
+        concurrency: usize,
         /// 输出 JSON（默认 YAML）
         #[arg(long)]
         json: bool,
@@ -606,6 +637,27 @@ fn dispatch(cli: Cli) -> Result<()> {
             user,
             json,
         } => sns_search::cmd_sns_search(keyword, limit, since, until, user, json),
+        Commands::SnsCollect {
+            output,
+            limit,
+            since,
+            until,
+            user,
+            no_media,
+            no_video,
+            concurrency,
+            json,
+        } => sns_collect::cmd_sns_collect(sns_collect::CollectOpts {
+            output,
+            limit,
+            since,
+            until,
+            user,
+            no_media,
+            no_video,
+            concurrency,
+            json,
+        }),
         Commands::BizArticles {
             limit,
             account,

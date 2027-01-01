@@ -57,6 +57,9 @@ base64 = "0.22"
 regex = "1"
 roxmltree = "0.20"
 
+# HTTP 客户端（朋友圈媒体 CDN 下载）
+reqwest = { version = "0.12", default-features = false, features = ["native-tls"] }
+
 # IPC Windows named pipe（Unix 直接用 tokio::net::UnixListener）
 [target.'cfg(windows)'.dependencies]
 interprocess = { version = "2", features = ["tokio"] }

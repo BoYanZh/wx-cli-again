@@ -4632,8 +4632,10 @@ fn parse_media_from_timeline(timeline: Node) -> Vec<Value> {
             let url_el = xml_child(media, "url");
             let thumb_el = xml_child(media, "thumb");
             let size_el = xml_child(media, "size");
+            let enc_el = xml_child(media, "enc");
             let mut out = serde_json::Map::new();
 
+            insert_media_string(&mut out, "id", xml_text(xml_child(media, "id")));
             insert_media_string(&mut out, "type", xml_text(xml_child(media, "type")));
             insert_media_string(&mut out, "sub_type", xml_text(xml_child(media, "sub_type")));
             insert_media_string(&mut out, "url", xml_text(url_el));
@@ -4642,6 +4644,7 @@ fn parse_media_from_timeline(timeline: Node) -> Vec<Value> {
             insert_media_string(&mut out, "url_key", xml_attr(url_el, "key"));
             insert_media_string(&mut out, "url_token", xml_attr(url_el, "token"));
             insert_media_string(&mut out, "url_enc_idx", xml_attr(url_el, "enc_idx"));
+            insert_media_string(&mut out, "enc_key", xml_attr(enc_el, "key"));
             insert_media_string(&mut out, "thumb_key", xml_attr(thumb_el, "key"));
             insert_media_string(&mut out, "thumb_token", xml_attr(thumb_el, "token"));
             insert_media_string(&mut out, "thumb_enc_idx", xml_attr(thumb_el, "enc_idx"));
@@ -4663,7 +4666,7 @@ fn parse_media_from_timeline(timeline: Node) -> Vec<Value> {
             insert_media_string(
                 &mut out,
                 "video_md5",
-                xml_text(xml_child(media, "videomd5")),
+                xml_attr(url_el, "videomd5").or_else(|| xml_text(xml_child(media, "videomd5"))),
             );
             insert_media_i64(
                 &mut out,
@@ -4695,8 +4698,31 @@ struct ParsedPost {
     create_time: i64,
     author_username: String,
     content: String,
+    content_type: String,
+    link_title: String,
+    link_url: String,
+    link_desc: String,
+    finder_feed: Option<Value>,
     media: Vec<Value>,
     location: String,
+}
+
+fn parse_finder_feed(content_obj: Node) -> Option<Value> {
+    let ff = xml_child(content_obj, "finderFeed")?;
+    let mut out = serde_json::Map::new();
+    insert_media_string(&mut out, "nickname", xml_text(xml_child(ff, "nickname")));
+    insert_media_string(&mut out, "desc", xml_text(xml_child(ff, "desc")));
+    insert_media_string(&mut out, "object_id", xml_text(xml_child(ff, "objectId")));
+    insert_media_i64(
+        &mut out,
+        "media_count",
+        xml_text(xml_child(ff, "mediaCount")).and_then(|v| v.parse::<i64>().ok()),
+    );
+    if out.is_empty() {
+        None
+    } else {
+        Some(Value::Object(out))
+    }
 }
 
 fn parse_post_xml_fallback(tid: i64, user_name_column: &str, content: &str) -> ParsedPost {
@@ -4722,6 +4748,11 @@ fn parse_post_xml_fallback(tid: i64, user_name_column: &str, content: &str) -> P
         create_time,
         author_username,
         content: text,
+        content_type: String::new(),
+        link_title: String::new(),
+        link_url: String::new(),
+        link_desc: String::new(),
+        finder_feed: None,
         media: Vec::new(),
         location,
     }
@@ -4760,11 +4791,40 @@ fn parse_post_xml(tid: i64, user_name_column: &str, content: &str) -> ParsedPost
         .map(str::to_string)
         .unwrap_or_default();
 
+    let content_obj = xml_child(timeline, "ContentObject");
+    let content_type = content_obj
+        .and_then(|co| xml_text(xml_child(co, "contentStyle")).or_else(|| xml_text(xml_child(co, "type"))))
+        .unwrap_or_default();
+    let raw_link_url = content_obj
+        .and_then(|co| xml_text(xml_child(co, "contentUrl")))
+        .unwrap_or_default();
+    let is_sight_boilerplate =
+        content_type == "15" && raw_link_url.contains("mmsupport-bin/readtemplate");
+    let (link_title, link_url, link_desc) = if is_sight_boilerplate {
+        (String::new(), String::new(), String::new())
+    } else {
+        (
+            content_obj
+                .and_then(|co| xml_text(xml_child(co, "title")))
+                .unwrap_or_default(),
+            raw_link_url,
+            content_obj
+                .and_then(|co| xml_text(xml_child(co, "description")))
+                .unwrap_or_default(),
+        )
+    };
+    let finder_feed = content_obj.and_then(parse_finder_feed);
+
     ParsedPost {
         tid,
         create_time,
         author_username,
         content: text,
+        content_type,
+        link_title,
+        link_url,
+        link_desc,
+        finder_feed,
         media,
         location,
     }
@@ -4776,17 +4836,32 @@ fn post_to_value(p: ParsedPost, names: &Names) -> Value {
     } else {
         names.display(&p.author_username)
     };
-    json!({
-        "tid": p.tid,
-        "timestamp": p.create_time,
-        "time": fmt_time(p.create_time, "%Y-%m-%d %H:%M"),
-        "author_username": p.author_username,
-        "author": author,
-        "content": p.content,
-        "media_count": p.media.len() as i64,
-        "media": p.media,
-        "location": p.location,
-    })
+    let mut obj = serde_json::Map::new();
+    obj.insert("tid".into(), json!(p.tid));
+    obj.insert("timestamp".into(), json!(p.create_time));
+    obj.insert("time".into(), json!(fmt_time(p.create_time, "%Y-%m-%d %H:%M")));
+    obj.insert("author_username".into(), json!(p.author_username));
+    obj.insert("author".into(), json!(author));
+    obj.insert("content".into(), json!(p.content));
+    if !p.content_type.is_empty() {
+        obj.insert("content_type".into(), json!(p.content_type));
+    }
+    if !p.link_title.is_empty() {
+        obj.insert("link_title".into(), json!(p.link_title));
+    }
+    if !p.link_url.is_empty() {
+        obj.insert("link_url".into(), json!(p.link_url));
+    }
+    if !p.link_desc.is_empty() {
+        obj.insert("link_desc".into(), json!(p.link_desc));
+    }
+    if let Some(ff) = p.finder_feed {
+        obj.insert("finder_feed".into(), ff);
+    }
+    obj.insert("media_count".into(), json!(p.media.len() as i64));
+    obj.insert("media".into(), json!(p.media));
+    obj.insert("location".into(), json!(p.location));
+    Value::Object(obj)
 }
 
 /// 查询朋友圈时间线：按时间/作者筛选。用于浏览自己或好友的朋友圈。
@@ -6357,5 +6432,61 @@ mod sns_tests {
         assert_eq!(item.get("width").and_then(Value::as_i64), Some(640));
         assert_eq!(item.get("height").and_then(Value::as_i64), Some(480));
         assert!(!item.contains_key("total_size"));
+    }
+
+    #[test]
+    fn parse_post_xml_extracts_links_finder_feed_and_video_enc_key() {
+        let xml_link = r#"
+<TimelineObject>
+  <createTime>1798777433</createTime>
+  <username>wxid_u1</username>
+  <contentDesc>推荐这篇文章</contentDesc>
+  <ContentObject>
+    <type>3</type>
+    <title>示例文章标题</title>
+    <description>摘要</description>
+    <contentUrl>https://example.com/post/1</contentUrl>
+    <finderFeed>
+      <nickname>某视频号</nickname>
+      <desc>视频号简介</desc>
+      <objectId>123456</objectId>
+      <mediaCount>1</mediaCount>
+    </finderFeed>
+  </ContentObject>
+</TimelineObject>
+"#;
+        let p = parse_post_xml(100, "", xml_link);
+        assert_eq!(p.content_type, "3");
+        assert_eq!(p.link_title, "示例文章标题");
+        assert_eq!(p.link_url, "https://example.com/post/1");
+        assert_eq!(p.link_desc, "摘要");
+        let ff = p.finder_feed.as_ref().unwrap();
+        assert_eq!(ff["nickname"], "某视频号");
+        assert_eq!(ff["media_count"], 1);
+
+        let xml_video = r#"
+<TimelineObject>
+  <createTime>1798777500</createTime>
+  <ContentObject>
+    <type>15</type>
+    <title>Weixin Sight</title>
+    <contentUrl>https://support.weixin.qq.com/cgi-bin/mmsupport-bin/readtemplate?t=page</contentUrl>
+    <mediaList>
+      <media>
+        <id>999</id>
+        <type>6</type>
+        <enc key="1437086259">1</enc>
+        <url type="1" md5="abc" videomd5="vmd5">http://video.example/dl</url>
+      </media>
+    </mediaList>
+  </ContentObject>
+</TimelineObject>
+"#;
+        let pv = parse_post_xml(101, "wxid_u2", xml_video);
+        assert!(pv.link_title.is_empty());
+        assert!(pv.link_url.is_empty());
+        assert_eq!(pv.media[0]["id"], "999");
+        assert_eq!(pv.media[0]["enc_key"], "1437086259");
+        assert_eq!(pv.media[0]["video_md5"], "vmd5");
     }
 }

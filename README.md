@@ -251,7 +251,7 @@ wx search "会议" --in "工作群" --since 2026-01-01
 
 ### 朋友圈（SNS）
 
-三个独立命令，区分"通知"和"帖子"：
+四个独立命令，覆盖通知、浏览、搜索与离线归档：
 
 ```bash
 wx sns-notifications                             # 点赞/评论通知（默认仅未读）
@@ -263,10 +263,14 @@ wx sns-feed --since 2026-04-01 -n 100            # 按时间
 
 wx sns-search "关键词"                           # 全文搜索朋友圈正文
 wx sns-search "婚礼" --user "李四" --since 2023-01-01
+
+wx sns-collect                                   # 增量收集全部本地朋友圈（文字/链接/图片/视频 → ~/.wx-cli/sns-archive）
+wx sns-collect -o ./sns-backup --no-video        # 自定义输出目录，仅收文字与图片
 ```
 
 - **sns-notifications** 返回互动通知：`type`（`like`/`comment`）、`from_nickname`、`content`（评论正文）、`feed_preview` + `feed_author`（对应原帖）
-- **sns-feed** / **sns-search** 返回朋友圈帖子：`author`、`content`（正文）、`media`、`media_count`、`location`、`timestamp`；`media` 字段含每张图的 url/thumb/key/token/md5/enc_idx/size，供下游做图片代理或离线渲染。`media_count = media.len()`，按 DOM 解析的合法 `<media>` 子节点计数（malformed XML 返回 0）
+- **sns-feed** / **sns-search** 返回朋友圈帖子：`author`、`content`（正文）、`content_type`、转发链接 `link_title`/`link_url`、视频号 `finder_feed`、`media`、`media_count`、`location`、`timestamp`；`media` 字段含每张图/视频的 id/url/thumb/key/enc_key/token/md5/enc_idx/size，供下游做图片代理或离线渲染。`media_count = media.len()`，按 DOM 解析的合法 `<media>` 子节点计数（malformed XML 返回 0）
+- **sns-collect** 按 `tid` 去重增量落盘：`posts.jsonl` + 按月 `markdown/YYYY-MM.md` + `media/YYYY-MM/`（自动完成 ISAAC-64 图片全量与视频前 128KB 解密，已下载文件断点跳过） + `state.json`
 
 朋友圈数据只覆盖你本地刷到过的帖子（微信 app 按需下载）。
 
